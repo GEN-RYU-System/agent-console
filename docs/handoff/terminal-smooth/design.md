@@ -522,3 +522,23 @@ KGI（最終の判定。便0では測らない）: PO が同じ操作（打鍵�
 ### 31-3. 残る問い
 - 【未確認】§30 の止まりが、Claude が書くのが遅いのか、tmux が Claude の出力を読むのが遅いのか。
 - 確かめ方: Claude を macOS の `script -r`（出力を時刻付きで記録する）の中で動かし、Claude が書いた時刻を tmux の手前で取る。§30 の pipe-pane の時刻と比べる。
+
+## 32. Claude が書いた時刻と tmux が読んだ時刻の比べ（2026-11-30・PO「1」）
+
+### 32-1. 測り方
+- Claude を macOS の `script -q -r -F`（書いた内容を時刻付きで記録する）の中で動かし、Claude が書いた時刻を tmux の手前で取った。同時に tmux の pipe-pane で tmux が読んだ時刻も取った。
+- Terminal.app（tapp/tappterm4.sh）と 0.56.2 の写し（scripts/servers4.ts）を交互に 4 回ずつ（scripts/run18.sh）。term1 は記録が 13 塊しか残らず測り損ね（§30 の term1 と同じ）。
+- 変換: pty/rec2txt.mjs。数え: pty/same2.mjs（§30 と同じ物差し）。結果: /tmp/ac-smooth0b/pty/same18.txt。
+
+### 32-2. 結果
+| | 回 | 物差し | 絵 | 50ms超 | 100ms超 | 最長 |
+|---|---|---|---|---|---|---|
+| Terminal.app | 3 | Claude が書いた時刻 | 375 | 16 | 3 | 126ms |
+| Terminal.app | 3 | tmux が読んだ時刻 | 376 | 15 | 2 | 126ms |
+| agent-console 0.56.2 | 4 | Claude が書いた時刻 | 870 | 17 | 7 | 269ms |
+| agent-console 0.56.2 | 4 | tmux が読んだ時刻 | 868 | 18 | 7 | 244ms |
+
+- 【事実】2 つの物差しはほぼ同じ数になった。止まりは Claude が書く前に起きている。tmux が読むのが遅いのではない。§29 の未確認はこれで閉じる。
+- 【事実】今回は Terminal.app でも 100ms 超が 3 回あった（§30 では 0）。1 回あたりは Terminal.app 1.0 回、agent-console 1.75 回。最長は 126ms と 269ms。
+- 【推測】agent-console は 1 目盛り 2.5 回の合図を送るので、Claude は 2.3 倍の絵を書いている（870 対 375）。ただし §28 で合図を 1 回に減らしても止まりは減らなかった。差の原因はまだ分からない。
+- 判断: 残りの止まりは Claude の中の処理で起きている。agent-console の中継・画面の側で直せる所は、ここまでの測りでは見つからない。
