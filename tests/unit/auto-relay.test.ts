@@ -45,11 +45,14 @@ const make = (o: Opts = {}) => {
   let checkThrows = false;
   let peek = o.peek ?? { ok: true };
   let table: PsAgeRow[] | "unreadable" = o.table ?? BASE_TABLE;
-  const start = vi.fn(async (_id: string, opts: RelayStartOpts) => {
+  // RelayManager と同じく、start が throw せずに戻った会話 id を引き継ぎ元として覚える（§37-18 判断 9）
+  const accepted = new Set<string>();
+  const start = vi.fn(async (id: string, opts: RelayStartOpts) => {
     captured = opts;
     // 引き継ぎの指示を受けた Claude は「パスだけ」を返す
     if (o.phase === "handoff") { reply = HANDOFF_PATH; truncated = false; }
     if (o.startThrows) throw new Error("not idle");
+    accepted.add(id);
     const phase = "phase" in o ? o.phase : "failed";
     if (phase === "done" || phase === "failed") opts.onSettled?.(phase);
     return { relayId: "r1" };
@@ -59,7 +62,7 @@ const make = (o: Opts = {}) => {
     now: () => clock,
     session: () => ({ exited: false, ...("claudeSessionId" in o ? (o.claudeSessionId !== undefined ? { claudeSessionId: o.claudeSessionId } : {}) : { claudeSessionId: "c1" }) }),
     lastReply: () => (reply === null ? null : { text: reply, truncated }),
-    wasRelaySource: () => o.source ?? false,
+    wasRelaySource: (id) => o.source ?? accepted.has(id),
     isHandoffReply: (r) => mentionsHandoff(r, RELAY_DIR),
     hasPendingWork: () => pending,
     checkInput: async () => { if (checkThrows) throw new Error("check failed"); return check; },
@@ -237,7 +240,7 @@ describe("parseEtime / parsePsAges", () => {
 });
 
 describe("K6 失敗", () => {
-  it("failed のあと 60 分以内は再試行せず、60 分たてば再試行する", async () => {
+  it("受付後の failed は 61 分たっても再試行しない（引き継ぎ元として覚えられる）", async () => {
     const t = make({ phase: "failed" });
     t.idleFor(30 * M, 25 * H);
     await t.ar.sweep(); // start。失敗は onSettled で届く
@@ -250,15 +253,22 @@ describe("K6 失敗", () => {
     expect(t.start).toHaveBeenCalledTimes(1);
     t.ramp(failAt + 61 * M);
     await t.ar.sweep();
-    expect(t.start).toHaveBeenCalledTimes(2);
+    expect(t.start).toHaveBeenCalledTimes(1);
   });
-  it("start が断られたとき（409）も 60 分は試さない", async () => {
+  it("start が断られたとき（409）は 60 分は試さず、61 分たてば再試行する", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const t = make({ startThrows: true });
     t.idleFor(30 * M, 25 * H);
     await t.ar.sweep();
     await t.ar.sweep();
     expect(t.start).toHaveBeenCalledTimes(1);
+    const rejectAt = t.getClock();
+    t.ramp(rejectAt + 59 * M);
+    await t.ar.sweep();
+    expect(t.start).toHaveBeenCalledTimes(1);
+    t.ramp(rejectAt + 61 * M);
+    await t.ar.sweep();
+    expect(t.start).toHaveBeenCalledTimes(2);
   });
   it("動いている間（handoff）は二重に始めない。done のあとは同じ会話をもう引き継がない", async () => {
     const t = make({ phase: "handoff" });
@@ -436,7 +446,7 @@ describe("K14 見回りの間隔に結果の読みが縛られない", () => {
     await t.ar.sweep();
     expect(t.start).toHaveBeenCalledTimes(1);
   });
-  it("failed が届けば、60 分あとに再試行する", async () => {
+  it("見回り 15 分でも failed が届けば inflight が外れ、引き継ぎ元なので再試行しない", async () => {
     const t = make({ phase: "handoff", timings: { sweepMs: 15 * M } });
     t.idleFor(30 * M, 25 * H);
     await t.ar.sweep();
@@ -447,6 +457,6 @@ describe("K14 見回りの間隔に結果の読みが縛られない", () => {
     expect(t.start).toHaveBeenCalledTimes(1);
     t.ramp(T0 + 106 * M);
     await t.ar.sweep();
-    expect(t.start).toHaveBeenCalledTimes(2);
+    expect(t.start).toHaveBeenCalledTimes(1);
   });
 });
