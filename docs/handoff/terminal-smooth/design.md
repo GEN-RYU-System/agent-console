@@ -716,3 +716,12 @@ KGI（最終の判定。便0では測らない）: PO が同じ操作（打鍵�
   3. 配線の SSOT: 24 時間・30 分などの値は server/config.ts に既定値（DEFAULT_RELAY_HANDOFF_TIMEOUT_MS と同じ形 server/config.ts:62,141,374）で置き、ほかへ書かない。idle の数え方は server/idle-judge.ts の nextIdleMs を使い、新しく書かない。状態は新しいファイルや表に持たず、サーバーのメモリの中だけ（再起動で数え直し＝引き継ぎが遅れる側）。
   4. 知らせ: Callout は @sa/components/Callout（src/pages/ConsolePage.tsx:5）の variant="info"（同ファイルの restoreNotices で使用中）。新しい部品・色の直書きはしない。引き継ぎの記録は 10 分で消える（server/relay.ts:51 doneKeepMs 600000）ので、知らせも 10 分で消える。
 - 自己審査 3: REVISE（§37-13 の PO 回答待ち）。
+
+### 37-13 PO の判断と最終の形（2026-11-30）
+- PO の回答: 「1」（返事を待っている会話は引き継がない）。
+- 見分け方: 最後の返事に「決めてほしいこと」か「【おすすめ】」がある（~/kb/00-rules/chat-layout.md の返事の型 3・4 が、質問するときに必ず書く印）、または NEEDS_DECISION:・BLOCKED:（server/idle-judge.ts:3）がある、または返事が読めない → 引き継がない。「決めることはありません」は印に当たらない。
+- 印は server/idle-judge.ts に `PO_QUESTION_MARK` として 1 か所に置く。DECISION_MARK は定期実行の自動クローズと Discord の見張りが使うので変えない。
+- §37-12 の 2（子の命令の条件）と 3（値は config.ts）を確定に入れる。命令の年齢は既存の readProcessTable を変えず、新しい関数で読む（server/hub.ts・http.ts など 6 か所が使っているため）。
+- 受入に K8（返事待ちを残す）・K9（子の命令がある会話を残す）を足す。
+- 外れたときの側: どの条件も、判断できなければ引き継がない側（メモリが空かないだけで、作業は止めない）。
+- 自己審査 4: APPROVE。根拠: 未確認だった 2 点（裏の命令・返事待ち）はそれぞれ公式の説明と PO の判断で決まり、守り方を試験 K8・K9 で確かめられる。残る未確認: 本物の長い会話で引き継ぎ後に新しい会話が続きから始めるか（K1 の実地の観測で見る）。
