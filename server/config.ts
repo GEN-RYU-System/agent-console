@@ -66,7 +66,7 @@ export const DEFAULT_AUTO_RELAY_AGE_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_AUTO_RELAY_IDLE_MS = 30 * 60 * 1000;
 /** 見回りの間隔（5 分） */
 export const DEFAULT_AUTO_RELAY_SWEEP_MS = 5 * 60 * 1000;
-/** 同じ会話の自動の引き継ぎが失敗したとき、次を試すまでの間隔（60 分） */
+/** 自動の引き継ぎが受付で断られたとき、同じ会話を次に試すまでの間隔（60 分）。受け付けた後の失敗は二度と試さない */
 export const DEFAULT_AUTO_RELAY_RETRY_MS = 60 * 60 * 1000;
 /** 自動の引き継ぎが done になってから古い会話を閉じるまでの待ち（60 秒） */
 export const DEFAULT_AUTO_RELAY_CLOSE_DELAY_MS = 60 * 1000;

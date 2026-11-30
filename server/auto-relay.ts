@@ -14,7 +14,7 @@ export interface AutoRelayTimings {
   idleMs: number;
   /** 見回りの間隔 */
   sweepMs: number;
-  /** 同じ会話の失敗から次を試すまで */
+  /** 受付で断られた会話を次に試すまで（受け付けた後の失敗は引き継ぎ元として覚えられ、二度と試さない） */
   retryMs: number;
   /** 子の命令がこれより長く生きていれば引き継がない */
   childMinAgeMs: number;
@@ -96,7 +96,7 @@ export class AutoRelay {
     this.timer = null;
   }
 
-  /** RelayManager から届いた結果。done は 2 度目をしない印、failed は時刻を控える（一覧は読まない） */
+  /** RelayManager から届いた結果。done は 2 度目をしない印、failed は時刻を控える（受付後は wasRelaySource が先に飛ばすので、今は控えるだけ）（一覧は読まない） */
   private settled(sessionId: string, phase: "done" | "failed"): void {
     this.inflight.delete(sessionId);
     if (phase === "done") this.relayed.add(sessionId);
