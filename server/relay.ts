@@ -2,7 +2,7 @@ import { mkdir, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { ACCOUNT_LOGIN_ROLE_ID, DEFAULT_RELAY_HANDOFF_TIMEOUT_MS, type Config } from "./config.ts";
+import { ACCOUNT_LOGIN_ROLE_ID, DEFAULT_AUTO_RELAY_CLOSE_DELAY_MS, DEFAULT_RELAY_HANDOFF_TIMEOUT_MS, type Config } from "./config.ts";
 import type { Hub } from "./hub.ts";
 import { MAX_NAME, waitName, waitReady, type LaunchDeps, type LaunchTiming } from "./launch.ts";
 import { SessionConflictError, SessionInputError, SessionNotFoundError, validateName, type Session, type SessionManager } from "./sessions.ts";
@@ -20,6 +20,10 @@ export interface RelayView {
   phase: RelayPhase;
   newSessionId?: string;
   reason?: RelayReason;
+  /** 自動の引き継ぎ（設計 §37）。手動では付かない */
+  auto?: boolean;
+  /** 自動の引き継ぎで、古い会話を閉じた */
+  closedOld?: boolean;
 }
 
 export interface RelayTiming {
@@ -37,9 +41,11 @@ export interface RelayTiming {
   handoffTimeoutMs: number;
   /** done・failed の記録を残す時間 */
   doneKeepMs: number;
+  /** 自動の引き継ぎが done になってから古い会話を閉じるまでの待ち */
+  autoCloseDelayMs: number;
 }
 
-export const defaultRelayTiming = (config: Pick<Config, "relayHandoffTimeoutMs">): RelayTiming => ({
+export const defaultRelayTiming = (config: Pick<Config, "relayHandoffTimeoutMs" | "autoRelayCloseDelayMs">): RelayTiming => ({
   pollMs: 3000,
   quietMs: 60000,
   readyPollMs: 3000,
@@ -48,6 +54,7 @@ export const defaultRelayTiming = (config: Pick<Config, "relayHandoffTimeoutMs">
   nameTimeoutMs: 15000,
   handoffTimeoutMs: config.relayHandoffTimeoutMs ?? DEFAULT_RELAY_HANDOFF_TIMEOUT_MS,
   doneKeepMs: 600000,
+  autoCloseDelayMs: config.autoRelayCloseDelayMs ?? DEFAULT_AUTO_RELAY_CLOSE_DELAY_MS,
 });
 
 /** 引き継ぎ書の置き場。config にあればそれ。無ければ本番のポート（AGENT_CONSOLE_PORT が未設定か空）のときだけ既定。 */
@@ -167,7 +174,7 @@ export class RelayManager {
    * 引き継ぎを受け付ける。条件を満たさなければ 404・409（フォルダは作らない）。
    * 受け付けたら新しい名前を決めてフォルダを作り、進行は裏で続ける。
    */
-  async start(sessionId: string): Promise<{ relayId: string }> {
+  async start(sessionId: string, opts: { auto?: boolean } = {}): Promise<{ relayId: string }> {
     const { sessions, hub, config, relayDir } = this.deps;
     const session = sessions.get(sessionId);
     if (!session) throw new SessionNotFoundError("session not found");
@@ -189,7 +196,7 @@ export class RelayManager {
     await mkdir(relayDir, { recursive: true, mode: 0o700 });
     await mkdir(folder, { mode: 0o700 });
     if (this.busy(sessionId)) throw new SessionConflictError("relay in progress");
-    const view: RelayView = { relayId: randomUUID(), oldSessionId: sessionId, oldName, newName, phase: "handoff" };
+    const view: RelayView = { relayId: randomUUID(), oldSessionId: sessionId, oldName, newName, phase: "handoff", ...(opts.auto === true ? { auto: true } : {}) };
     this.views.set(view.relayId, view);
     this.publish();
     const run = this.run(view, session, path.join(folder, "HANDOFF.md")).finally(() => this.inflight.delete(run));
@@ -270,8 +277,23 @@ export class RelayManager {
     else console.warn("relay: could not send /rename (write in progress); sending the prompt anyway");
     if (!(await waitReady(deps, created.id))) return this.fail(view, "not_ready");
     if (!(await hub.submitText(created.id, startPrompt(view.oldName, file)))) return this.fail(view, "send_failed");
-    // 6 完了。古いセッションは閉じない
+    // 6 完了。手動のときは古いセッションを閉じない
     this.update(view, { phase: "done" });
     this.finish(view);
+    if (view.auto === true) await this.closeOld(view, old);
+  }
+
+  /** 自動のときだけ。待ったあと、古い会話が残っていて送信予約も無ければ閉じる。閉じられなければ残して記録する */
+  private async closeOld(view: RelayView, old: Session): Promise<void> {
+    const { hub, sessions } = this.deps;
+    await sleep(this.timing.autoCloseDelayMs);
+    if (this.gone(old.id) || hub.hasPendingWork(old.id)) return;
+    try {
+      await sessions.close(old.id);
+    } catch (err) {
+      console.error("relay: could not close the old session:", err instanceof Error ? err.message : err);
+      return;
+    }
+    if (this.views.has(view.relayId)) this.update(view, { closedOld: true });
   }
 }

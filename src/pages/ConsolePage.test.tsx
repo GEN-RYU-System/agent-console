@@ -263,6 +263,29 @@ describe("ConsolePage restore notices (K5, K8 screen side)", () => {
   });
 });
 
+describe("ConsolePage auto relay notice (K3 screen side)", () => {
+  it("auto と closedOld の relay だけ info の知らせを出し、閉じるボタンで消える。手動・閉じていないものは出さない", async () => {
+    fetchState.mockResolvedValue({
+      ...state,
+      relays: [
+        { relayId: "r1", oldSessionId: "s1", oldName: "設計 5", newName: "設計 6", phase: "done", newSessionId: "s2", auto: true, closedOld: true },
+        { relayId: "r2", oldSessionId: "s1", oldName: "手動 1", newName: "手動 2", phase: "done", newSessionId: "s3" },
+        { relayId: "r3", oldSessionId: "s1", oldName: "未閉 1", newName: "未閉 2", phase: "done", newSessionId: "s4", auto: true },
+      ],
+    });
+    render(<ConsolePage />);
+    const box = await screen.findByTestId("relay-auto-done");
+    expect(box.textContent).toContain("「設計 5」を「設計 6」へ自動で引き継ぎ、古い会話を閉じました");
+    expect(screen.getAllByTestId("relay-auto-done")).toHaveLength(1);
+    fireEvent.click(within(box).getByRole("button", { name: "閉じる" }));
+    await waitFor(() => expect(screen.queryByTestId("relay-auto-done")).toBeNull());
+  });
+  it("キー ac.relay.autoDone が ja.json にある", () => {
+    const ja = JSON.parse(readFileSync("src/locales/ja.json", "utf8")) as { ac: { relay: { autoDone: string } } };
+    expect(ja.ac.relay.autoDone).toBe("「{{old}}」を「{{new}}」へ自動で引き継ぎ、古い会話を閉じました");
+  });
+});
+
 describe("ConsolePage terminal notices (K15 screen side)", () => {
   it("shows the tmux-missing notice and the cannot-attach notice, and hides them after dismissing", async () => {
     fetchState.mockResolvedValue({ ...state, terminalNotices: [{ reason: "tmuxMissing" }, { reason: "cannotAttach", name: "work-1" }] });

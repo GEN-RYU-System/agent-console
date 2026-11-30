@@ -72,12 +72,12 @@ export interface PsAgeRow {
   comm: string;
 }
 
-/** ps の etime（`[[dd-]hh:]mm:ss`）を ms に。解釈できなければ null */
+/** ps の etime（`[[dd-]hh:]mm:ss`。秒だけの `05` も読む）を ms に。解釈できなければ null */
 export function parseEtime(text: string): number | null {
-  const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(text.trim());
+  const m = /^(?:(\d+)-)?(?:(?:(\d+):)?(\d+):)?(\d+)$/.exec(text.trim());
   if (!m) return null;
   const sec = Number(m[4]);
-  const min = Number(m[3]);
+  const min = m[3] === undefined ? 0 : Number(m[3]);
   const hour = m[2] === undefined ? 0 : Number(m[2]);
   const day = m[1] === undefined ? 0 : Number(m[1]);
   return (((day * 24 + hour) * 60 + min) * 60 + sec) * 1000;

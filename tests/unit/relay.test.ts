@@ -42,19 +42,20 @@ describe("resolveRelayDir", () => {
 });
 
 type Verdict = { ok: boolean; hasClaude: boolean; reason?: string };
-const TIMING: RelayTiming = { pollMs: 5, quietMs: 60, readyPollMs: 5, readyTimeoutMs: 100, namePollMs: 5, nameTimeoutMs: 20, handoffTimeoutMs: 400, doneKeepMs: 40 };
+const TIMING: RelayTiming = { pollMs: 5, quietMs: 60, readyPollMs: 5, readyTimeoutMs: 100, namePollMs: 5, nameTimeoutMs: 20, handoffTimeoutMs: 400, doneKeepMs: 40, autoCloseDelayMs: 30 };
 const OLD_ID = "abcdef12-0000-4000-8000-000000000001";
 const NOW = () => new Date("2026-10-14T00:00:00.000Z"); // 09:00:00 JST
 
 interface FakeSession { id: string; name: string; roleId: string; cwd: string; branch: string | null; exited: boolean }
 
-const setup = async (opts: { noRelayDir?: boolean; capacity?: boolean | (() => boolean); restoreThrows?: Error; role?: string; oldExited?: boolean; pending?: boolean; oldName?: string } = {}) => {
+const setup = async (opts: { noRelayDir?: boolean; capacity?: boolean | (() => boolean); restoreThrows?: Error; role?: string; oldExited?: boolean; pending?: boolean | (() => boolean); oldName?: string; closeThrows?: boolean; timing?: Partial<RelayTiming> } = {}) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "ac-relay-"));
   const relayDir = path.join(root, "relay");
   const old: FakeSession = { id: OLD_ID, name: "設計 5", roleId: opts.role ?? "echo", cwd: "/work/tree", branch: "feat/x", exited: opts.oldExited ?? false };
   const all: FakeSession[] = [old];
   const sessions = {
     get: vi.fn((id: string) => all.find((s) => s.id === id)),
+    close: vi.fn(async (id: string) => { if (opts.closeThrows) throw new Error("close failed"); const s = all.find((x) => x.id === id); if (s) s.exited = true; }),
     hasCapacity: vi.fn(() => (typeof opts.capacity === "function" ? opts.capacity() : opts.capacity ?? true)),
     restore: vi.fn((input: { role: { id: string }; name: string; cwd: string; branch: string | null; manualInitialName?: boolean }) => {
       if (opts.restoreThrows) throw opts.restoreThrows;
@@ -71,11 +72,11 @@ const setup = async (opts: { noRelayDir?: boolean; capacity?: boolean | (() => b
     submitText: vi.fn(async (id: string, text: string) => { calls.push(`submit:${id}:${text}`); return id === OLD_ID ? state.submitOld : state.submitNew; }),
     sendName: vi.fn((id: string, name: string) => { calls.push(`name:${id}:${name}`); if (state.sendName) state.names.set(id, name); return state.sendName; }),
     displayNames: vi.fn(() => (opts.oldName ? new Map([[OLD_ID, opts.oldName], ...state.names]) : state.names)),
-    hasPendingWork: vi.fn(() => opts.pending ?? false),
+    hasPendingWork: vi.fn(() => (typeof opts.pending === "function" ? opts.pending() : opts.pending ?? false)),
     setRelays: vi.fn((r: RelayView[]) => { state.relays.push(JSON.parse(JSON.stringify(r)) as RelayView[]); }),
   };
   const config = { roles: [{ id: "echo", needsWorktree: false, command: ["echo"] }, { id: "account-login", needsWorktree: false, command: ["x"] }] };
-  const manager = new RelayManager({ config: config as never, sessions: sessions as never, hub: hub as never, relayDir: opts.noRelayDir ? null : relayDir }, NOW, TIMING);
+  const manager = new RelayManager({ config: config as never, sessions: sessions as never, hub: hub as never, relayDir: opts.noRelayDir ? null : relayDir }, NOW, { ...TIMING, ...opts.timing });
   return { manager, sessions, hub, state, calls, relayDir, root, old, all };
 };
 
@@ -289,5 +290,60 @@ describe("K10 失敗", () => {
     });
     expect(await runToEnd(t)).toMatchObject({ phase: "failed", reason: "not_ready", newSessionId: "new-1" });
     expect(t.hub.submitText).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("K3 自動の引き継ぎで古い会話を閉じる", () => {
+  const T = { doneKeepMs: 2000, autoCloseDelayMs: 150 };
+  const finish = async (t: Awaited<ReturnType<typeof setup>>, auto: boolean): Promise<void> => {
+    await t.manager.start(OLD_ID, auto ? { auto: true } : undefined);
+    await writeFile(path.join(await folderOf(t.relayDir), "HANDOFF.md"), "x");
+  };
+  it("auto で done → CLOSE_DELAY 後に close が 1 回。closedOld が publish される。待つ間は閉じない", async () => {
+    const t = track(await setup({ timing: T }));
+    await finish(t, true);
+    await vi.waitFor(() => expect(t.manager.list()[0]?.phase).toBe("done"), { timeout: 2000 });
+    expect(t.sessions.close).not.toHaveBeenCalled();
+    await t.manager.settled();
+    expect(t.sessions.close).toHaveBeenCalledTimes(1);
+    expect(t.sessions.close).toHaveBeenCalledWith(OLD_ID);
+    expect(t.manager.list()[0]).toMatchObject({ phase: "done", auto: true, closedOld: true });
+  });
+  it("手動の done では close が呼ばれない・auto も closedOld も付かない", async () => {
+    const t = track(await setup({ timing: T }));
+    await finish(t, false);
+    await t.manager.settled();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(t.sessions.close).not.toHaveBeenCalled();
+    expect(t.manager.list()[0].auto).toBeUndefined();
+    expect(t.manager.list()[0].closedOld).toBeUndefined();
+  });
+  it("failed のとき close が呼ばれない", async () => {
+    const t = track(await setup({ timing: T }));
+    t.state.submitOld = false;
+    await t.manager.start(OLD_ID, { auto: true });
+    await t.manager.settled();
+    expect(t.manager.list()[0]).toMatchObject({ phase: "failed", auto: true });
+    expect(t.sessions.close).not.toHaveBeenCalled();
+  });
+  it("送信予約が残っていれば閉じない", async () => {
+    let pending = false;
+    const t = track(await setup({ pending: () => pending, timing: T }));
+    await finish(t, true);
+    await vi.waitFor(() => expect(t.manager.list()[0]?.phase).toBe("done"), { timeout: 2000 });
+    pending = true;
+    await t.manager.settled();
+    expect(t.sessions.close).not.toHaveBeenCalled();
+    expect(t.manager.list()[0].closedOld).toBeUndefined();
+  });
+  it("閉じるのに失敗したら古い会話を残し、closedOld は付かない", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const t = track(await setup({ closeThrows: true, timing: T }));
+    await finish(t, true);
+    await t.manager.settled();
+    expect(t.sessions.close).toHaveBeenCalledTimes(1);
+    expect(t.manager.list()[0]).toMatchObject({ phase: "done", auto: true });
+    expect(t.manager.list()[0].closedOld).toBeUndefined();
+    expect(t.old.exited).toBe(false);
   });
 });

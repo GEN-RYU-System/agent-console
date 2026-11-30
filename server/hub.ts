@@ -166,6 +166,9 @@ interface CaseSayTarget {
   claudeVersion: string;
 }
 
+/** 標本ごとの会話の Claude（startedAt は `claude agents --json` のエポック ms、pid はその Claude の pid） */
+export interface SampledAgent { startedAt: number; pid: number }
+
 export class Hub {
   private agents: AgentRow[] | null = null;
   private ledger: LedgerSnapshot | null = null;
@@ -175,7 +178,7 @@ export class Hub {
   private stoppers: Array<() => void> = [];
   private readonly tracker = new BreakTracker();
   /** claude agents の取得ごとに、各セッションの状態を渡す先（自動クローズの標本）。取得失敗のときは null */
-  private readonly sampleListeners = new Set<(states: ReadonlyMap<string, SessionState> | null, at: number, startedAt: ReadonlyMap<string, number>) => void>();
+  private readonly sampleListeners = new Set<(states: ReadonlyMap<string, SessionState> | null, at: number, agents: ReadonlyMap<string, SampledAgent>) => void>();
   /** 直近の snapshot の表示名（ps を走らせずに名前だけ欲しい呼び出し用） */
   private lastNames = new Map<string, string>();
   private readonly sendNotification: NotificationSender | null;
@@ -283,15 +286,15 @@ export class Hub {
   }
 
   /** claude agents を取るたびに、アプリのセッション id ごとの状態（取得失敗なら null）を渡す。自動クローズの標本用 */
-  onAgentsSampled(listener: (states: ReadonlyMap<string, SessionState> | null, at: number, startedAt: ReadonlyMap<string, number>) => void): () => void {
+  onAgentsSampled(listener: (states: ReadonlyMap<string, SessionState> | null, at: number, agents: ReadonlyMap<string, SampledAgent>) => void): () => void {
     this.sampleListeners.add(listener);
     return () => this.sampleListeners.delete(listener);
   }
 
-  /** startedAt は、アプリのセッション id → `claude agents --json` の startedAt（取得失敗のときは空）。設計 §37-14 */
-  private emitSample(states: ReadonlyMap<string, SessionState> | null, startedAt: ReadonlyMap<string, number> = new Map()): void {
+  /** agents は、アプリのセッション id → `claude agents --json` の startedAt と Claude の pid（取得失敗のときは空）。設計 §37-14・§37-15 */
+  private emitSample(states: ReadonlyMap<string, SessionState> | null, agents: ReadonlyMap<string, SampledAgent> = new Map()): void {
     const at = Date.now();
-    for (const l of this.sampleListeners) { try { l(states, at, startedAt); } catch (e) { console.error("hub: sample listener failed:", e instanceof Error ? e.message : e); } }
+    for (const l of this.sampleListeners) { try { l(states, at, agents); } catch (e) { console.error("hub: sample listener failed:", e instanceof Error ? e.message : e); } }
   }
 
   /** 既存のセッションの表示名（Claude 側の名前を優先）が変わったときに呼ばれる（復元リストの保存し直し用）。 */
@@ -891,10 +894,10 @@ export class Hub {
     if (this.agents === null) { this.reviewPendingTurnEnds(false); this.emitSample(null); return; }
     const table = await readProcessTable().catch(() => []);
     const states = new Map<string, SessionState>();
-    const startedAt = new Map<string, number>();
+    const sampledAgents = new Map<string, SampledAgent>();
     for (const s of this.sessions.list()) {
       const agent = agentForSession({ exited: s.exited, pids: descendantPids(s.term.pid, table) }, this.agents);
-      if (typeof agent?.startedAt === "number") startedAt.set(s.id, agent.startedAt);
+      if (agent !== undefined && typeof agent.startedAt === "number") sampledAgents.set(s.id, { startedAt: agent.startedAt, pid: agent.pid });
       states.set(s.id, stateForSession({ exited: s.exited, pids: descendantPids(s.term.pid, table) }, this.agents));
       // Claude の sessionId を知ったら控える（再起動のあとに同じ会話を開き直すため。UUID の形でなければ無視される）
       if (agent?.sessionId !== undefined) {
@@ -908,7 +911,7 @@ export class Hub {
       }
     }
     this.reviewPendingTurnEnds(true);
-    this.emitSample(states, startedAt);
+    this.emitSample(states, sampledAgents);
   }
 
   /**

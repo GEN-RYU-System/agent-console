@@ -65,6 +65,10 @@ export interface RelayView {
   phase: RelayPhase;
   newSessionId?: string;
   reason?: RelayReason;
+  /** 24 時間で自動の引き継ぎ（手動では付かない） */
+  auto?: boolean;
+  /** 自動の引き継ぎで古い会話を閉じた */
+  closedOld?: boolean;
 }
 
 export interface ConsoleState {
