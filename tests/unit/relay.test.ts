@@ -2,7 +2,7 @@ import { mkdtemp, readdir, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { RelayManager, nextRelayName, resolveRelayDir, type RelayTiming, type RelayView } from "../../server/relay.ts";
+import { RelayManager, mentionsHandoff, nextRelayName, resolveRelayDir, type RelayTiming, type RelayView } from "../../server/relay.ts";
 import { SessionConflictError, SessionInputError, SessionNotFoundError } from "../../server/sessions.ts";
 
 describe("K8 nextRelayName", () => {
@@ -345,5 +345,121 @@ describe("K3 自動の引き継ぎで古い会話を閉じる", () => {
     expect(t.manager.list()[0]).toMatchObject({ phase: "done", auto: true });
     expect(t.manager.list()[0].closedOld).toBeUndefined();
     expect(t.old.exited).toBe(false);
+  });
+});
+
+describe("K10 引き継ぎ元の会話を覚える・K11 閉じる直前の見直し・onSettled", () => {
+  const T = { doneKeepMs: 2000, autoCloseDelayMs: 150 };
+  const finish = async (t: Awaited<ReturnType<typeof setup>>, opts?: Parameters<RelayManager["start"]>[1]): Promise<void> => {
+    await t.manager.start(OLD_ID, opts);
+    await writeFile(path.join(await folderOf(t.relayDir), "HANDOFF.md"), "x");
+  };
+  it("K10 受け付けた引き継ぎの元は、手動でも自動でも wasRelaySource が true。done・failed の後も残る", async () => {
+    const t = track(await setup({ timing: T }));
+    expect(t.manager.wasRelaySource(OLD_ID)).toBe(false);
+    await finish(t);
+    expect(t.manager.wasRelaySource(OLD_ID)).toBe(true);
+    await t.manager.settled();
+    expect(t.manager.wasRelaySource(OLD_ID)).toBe(true);
+    const f = track(await setup({ timing: T }));
+    f.state.submitOld = false;
+    await f.manager.start(OLD_ID, { auto: true });
+    await f.manager.settled();
+    expect(f.manager.list()[0]).toMatchObject({ phase: "failed" });
+    expect(f.manager.wasRelaySource(OLD_ID)).toBe(true);
+  });
+  it("K10 受け付けられなかった（409）ときは覚えない", async () => {
+    const t = track(await setup({ oldExited: true }));
+    await expect(t.manager.start(OLD_ID)).rejects.toBeInstanceOf(SessionConflictError);
+    expect(t.manager.wasRelaySource(OLD_ID)).toBe(false);
+  });
+  it("K11 待ちの間に busy などになり closeGuard が false なら、close は呼ばれず keptOld が付く。guard は待ったあとに呼ばれる", async () => {
+    let ok = true;
+    const guard = vi.fn(async () => ok);
+    const t = track(await setup({ timing: T }));
+    await finish(t, { auto: true, closeGuard: guard });
+    await vi.waitFor(() => expect(t.manager.list()[0]?.phase).toBe("done"), { timeout: 2000 });
+    expect(guard).not.toHaveBeenCalled();
+    ok = false;
+    await t.manager.settled();
+    expect(guard).toHaveBeenCalledTimes(1);
+    expect(t.sessions.close).not.toHaveBeenCalled();
+    expect(t.manager.list()[0]).toMatchObject({ phase: "done", auto: true, keptOld: true });
+    expect(t.manager.list()[0].closedOld).toBeUndefined();
+    expect(t.old.exited).toBe(false);
+  });
+  it("K11 closeGuard が true なら閉じて closedOld。keptOld は付かない", async () => {
+    const t = track(await setup({ timing: T }));
+    await finish(t, { auto: true, closeGuard: async () => true });
+    await t.manager.settled();
+    expect(t.sessions.close).toHaveBeenCalledTimes(1);
+    expect(t.manager.list()[0]).toMatchObject({ closedOld: true });
+    expect(t.manager.list()[0].keptOld).toBeUndefined();
+  });
+  it("K11 closeGuard が throw したときも閉じず keptOld", async () => {
+    const t = track(await setup({ timing: T }));
+    await finish(t, { auto: true, closeGuard: async () => { throw new Error("ps failed"); } });
+    await t.manager.settled();
+    expect(t.sessions.close).not.toHaveBeenCalled();
+    expect(t.manager.list()[0]).toMatchObject({ keptOld: true });
+  });
+  it("K11 送信予約が待ちの間に入ったときも閉じず keptOld", async () => {
+    let pending = false;
+    const t = track(await setup({ pending: () => pending, timing: T }));
+    await finish(t, { auto: true, closeGuard: async () => true });
+    await vi.waitFor(() => expect(t.manager.list()[0]?.phase).toBe("done"), { timeout: 2000 });
+    pending = true;
+    await t.manager.settled();
+    expect(t.sessions.close).not.toHaveBeenCalled();
+    expect(t.manager.list()[0]).toMatchObject({ keptOld: true });
+  });
+  it("K11 close が失敗したときも keptOld（closedOld は付かない）", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const t = track(await setup({ closeThrows: true, timing: T }));
+    await finish(t, { auto: true });
+    await t.manager.settled();
+    expect(t.sessions.close).toHaveBeenCalledTimes(1);
+    expect(t.manager.list()[0]).toMatchObject({ keptOld: true });
+    expect(t.manager.list()[0].closedOld).toBeUndefined();
+  });
+  it("K11 待ちの間に古い会話が消えたときは keptOld を付けない（閉じる物が無い）", async () => {
+    const t = track(await setup({ timing: T }));
+    await finish(t, { auto: true, closeGuard: async () => true });
+    await vi.waitFor(() => expect(t.manager.list()[0]?.phase).toBe("done"), { timeout: 2000 });
+    t.old.exited = true;
+    await t.manager.settled();
+    expect(t.sessions.close).not.toHaveBeenCalled();
+    expect(t.manager.list()[0].keptOld).toBeUndefined();
+  });
+  it("K14 onSettled は done・failed を 1 回ずつ、done のときは古い会話を閉じる前に届く", async () => {
+    const seen: string[] = [];
+    const t = track(await setup({ timing: T }));
+    await finish(t, { auto: true, onSettled: (p) => seen.push(`${p}:${t.sessions.close.mock.calls.length}`) });
+    await t.manager.settled();
+    expect(seen).toEqual(["done:0"]);
+    const f = track(await setup({ timing: T }));
+    f.state.submitOld = false;
+    const failed: string[] = [];
+    await f.manager.start(OLD_ID, { auto: true, onSettled: (p) => failed.push(p) });
+    await f.manager.settled();
+    expect(failed).toEqual(["failed"]);
+  });
+  it("K14 記録が消えた後でも onSettled は届いている（doneKeepMs と無関係）", async () => {
+    const seen: string[] = [];
+    const t = track(await setup({ timing: { doneKeepMs: 20, autoCloseDelayMs: 5 } }));
+    await finish(t, { auto: true, onSettled: (p) => seen.push(p) });
+    await t.manager.settled();
+    await vi.waitFor(() => expect(t.manager.list()).toHaveLength(0), { timeout: 1000 });
+    expect(seen).toEqual(["done"]);
+  });
+});
+
+describe("mentionsHandoff", () => {
+  it("relayDir の中の HANDOFF.md のパスが入っていれば true。外・別名・relayDir 無しは false", () => {
+    expect(mentionsHandoff("/r/relay/20261129-101500-abcdef12/HANDOFF.md", "/r/relay")).toBe(true);
+    expect(mentionsHandoff("書きました: /r/relay/x/HANDOFF.md", "/r/relay/")).toBe(true);
+    expect(mentionsHandoff("/other/x/HANDOFF.md", "/r/relay")).toBe(false);
+    expect(mentionsHandoff("/r/relay/x/notes.md", "/r/relay")).toBe(false);
+    expect(mentionsHandoff("/r/relay/x/HANDOFF.md", null)).toBe(false);
   });
 });

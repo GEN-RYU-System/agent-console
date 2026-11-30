@@ -1,18 +1,32 @@
 import { describe, expect, it, vi } from "vitest";
 import { AutoRelay, type AutoRelayDeps } from "../../server/auto-relay.ts";
+import { gapLimitMsFor } from "../../server/routine-closer.ts";
 import { PO_QUESTION_MARK } from "../../server/idle-judge.ts";
 import { parseEtime, parsePsAges, type PsAgeRow } from "../../server/process-tree.ts";
 import type { SessionState } from "../../server/agents.ts";
-import type { RelayPhase } from "../../server/relay.ts";
+import { mentionsHandoff, type RelayPhase, type RelayStartOpts } from "../../server/relay.ts";
 
 const H = 60 * 60_000;
 const M = 60_000;
 const T0 = 1_000_000_000_000;
-const TIMINGS = { ageMs: 24 * H, idleMs: 30 * M, sweepMs: 5 * M, retryMs: 60 * M, childMinAgeMs: 60_000 };
+const TIMINGS = { ageMs: 24 * H, idleMs: 30 * M, sweepMs: 5 * M, retryMs: 60 * M, childMinAgeMs: 60_000, gapLimitMs: gapLimitMsFor(3000) };
 const ID = "s1";
 const CLAUDE_PID = 100;
+const RELAY_DIR = "/work/relay";
 
-interface Opts { reply?: string | null; pending?: boolean; table?: PsAgeRow[] | "unreadable"; phase?: RelayPhase | undefined; startThrows?: boolean; claudeSessionId?: string | undefined }
+interface Opts {
+  reply?: string | null;
+  truncated?: boolean;
+  pending?: boolean;
+  table?: PsAgeRow[] | "unreadable";
+  phase?: RelayPhase | undefined;
+  startThrows?: boolean;
+  claudeSessionId?: string | undefined;
+  source?: boolean;
+  check?: { ok: boolean; hasClaude: boolean };
+  peek?: { ok: boolean };
+  timings?: Partial<typeof TIMINGS>;
+}
 
 const row = (pid: number, ppid: number, ageMs: number, comm: string): PsAgeRow => ({ pid, ppid, ageMs, comm });
 /** pty の root(10) → shell(50) → Claude(100)。どれも 25 時間生きている */
@@ -20,27 +34,59 @@ const BASE_TABLE: PsAgeRow[] = [row(10, 1, 25 * H, "tmux"), row(50, 10, 25 * H, 
 
 const make = (o: Opts = {}) => {
   let clock = T0;
-  const start = vi.fn(async (_id: string, _opts: { auto: true }) => { if (o.startThrows) throw new Error("not idle"); return { relayId: "r1" }; });
+  let lastAt = T0;
+  let startedAtAgo = 25 * H;
+  let captured: RelayStartOpts | undefined;
+  let pending = o.pending ?? false;
+  let check = o.check ?? { ok: true, hasClaude: true };
+  let peek = o.peek ?? { ok: true };
+  let table: PsAgeRow[] | "unreadable" = o.table ?? BASE_TABLE;
+  const start = vi.fn(async (_id: string, opts: RelayStartOpts) => {
+    captured = opts;
+    if (o.startThrows) throw new Error("not idle");
+    const phase = "phase" in o ? o.phase : "failed";
+    if (phase === "done" || phase === "failed") opts.onSettled?.(phase);
+    return { relayId: "r1" };
+  });
   const deps: AutoRelayDeps = {
-    timings: TIMINGS,
+    timings: { ...TIMINGS, ...o.timings },
     now: () => clock,
     session: () => ({ exited: false, ...("claudeSessionId" in o ? (o.claudeSessionId !== undefined ? { claudeSessionId: o.claudeSessionId } : {}) : { claudeSessionId: "c1" }) }),
-    lastReply: () => ("reply" in o ? (o.reply as string | null) : "完了しました。決めることはありません。"),
-    hasPendingWork: () => o.pending ?? false,
-    readAges: async () => { if (o.table === "unreadable") throw new Error("ps failed"); return o.table ?? BASE_TABLE; },
+    lastReply: () => {
+      const text = "reply" in o ? (o.reply as string | null) : "完了しました。決めることはありません。";
+      return text === null ? null : { text, truncated: o.truncated ?? false };
+    },
+    wasRelaySource: () => o.source ?? false,
+    isHandoffReply: (r) => mentionsHandoff(r, RELAY_DIR),
+    hasPendingWork: () => pending,
+    checkInput: async () => check,
+    peekInput: async () => peek,
+    readAges: async () => { if (table === "unreadable") throw new Error("ps failed"); return table; },
     start,
-    relayPhase: () => ("phase" in o ? o.phase : "failed"),
   };
   const ar = new AutoRelay(deps);
-  const agents = (startedAtAgo: number): ReadonlyMap<string, { startedAt: number; pid: number }> => new Map([[ID, { startedAt: T0 - startedAtAgo, pid: CLAUDE_PID }]]);
-  /** idle を idleFor だけ続けた標本を作り、時計をその時刻にそろえる */
-  const idleFor = (idleFor: number, startedAtAgo: number, state: SessionState = "idle"): void => {
+  const agents = (ago: number): ReadonlyMap<string, { startedAt: number; pid: number }> => new Map([[ID, { startedAt: T0 - ago, pid: CLAUDE_PID }]]);
+  /** lastAt から to まで、1 分ごと（gapLimit 以内）に標本を取る。時計も to にそろえる */
+  const ramp = (to: number, state: SessionState = "idle"): void => {
     const a = agents(startedAtAgo);
-    ar.sample(new Map([[ID, state]]), T0, a);
-    ar.sample(new Map([[ID, state]]), T0 + idleFor, a);
-    clock = T0 + idleFor;
+    for (let at = lastAt + M; at < to; at += M) ar.sample(new Map([[ID, state]]), at, a);
+    ar.sample(new Map([[ID, state]]), to, a);
+    lastAt = to;
+    clock = to;
   };
-  return { ar, start, idleFor, setClock: (t: number) => { clock = t; }, getClock: () => clock, agents };
+  /** idle を idleFor だけ続けた標本を作り、時計をその時刻にそろえる */
+  const idleFor = (idleFor: number, ago: number, state: SessionState = "idle"): void => {
+    startedAtAgo = ago;
+    ar.sample(new Map([[ID, state]]), T0, agents(ago));
+    ramp(T0 + idleFor, state);
+  };
+  /** 1 回だけ標本を取る（間隔は呼ぶ側が決める） */
+  const sampleAt = (at: number, state: SessionState = "idle"): void => {
+    ar.sample(new Map([[ID, state]]), at, agents(startedAtAgo));
+    lastAt = at;
+    clock = at;
+  };
+  return { ar, start, idleFor, ramp, sampleAt, setPending: (v: boolean) => { pending = v; }, setCheck: (v: { ok: boolean; hasClaude: boolean }) => { check = v; }, setPeek: (v: { ok: boolean }) => { peek = v; }, setTable: (v: PsAgeRow[] | "unreadable") => { table = v; }, setClock: (t: number) => { clock = t; }, getClock: () => clock, agents, opts: () => captured };
 };
 
 describe("K5 24 時間・idle 30 分", () => {
@@ -49,7 +95,7 @@ describe("K5 24 時間・idle 30 分", () => {
     t.idleFor(30 * M, 24 * H);
     await t.ar.sweep();
     expect(t.start).toHaveBeenCalledTimes(1);
-    expect(t.start).toHaveBeenCalledWith(ID, { auto: true });
+    expect(t.start).toHaveBeenCalledWith(ID, expect.objectContaining({ auto: true }));
   });
   it("23 時間 59 分では呼ばれない", async () => {
     const t = make();
@@ -89,17 +135,12 @@ describe("K7 busy / waiting", () => {
   });
   it("idle が途中で busy になったら数え直し", async () => {
     const t = make();
-    const a = new Map([[ID, { startedAt: T0 - 30 * H, pid: CLAUDE_PID }]]);
-    t.ar.sample(new Map([[ID, "idle" as SessionState]]), T0, a);
-    t.ar.sample(new Map([[ID, "idle" as SessionState]]), T0 + 25 * M, a);
-    t.ar.sample(new Map([[ID, "working" as SessionState]]), T0 + 26 * M, a);
-    t.ar.sample(new Map([[ID, "idle" as SessionState]]), T0 + 27 * M, a);
-    t.ar.sample(new Map([[ID, "idle" as SessionState]]), T0 + 40 * M, a);
-    t.setClock(T0 + 40 * M);
+    t.idleFor(25 * M, 30 * H);
+    t.ramp(T0 + 26 * M, "working");
+    t.ramp(T0 + 40 * M);
     await t.ar.sweep();
     expect(t.start).not.toHaveBeenCalled();
-    t.ar.sample(new Map([[ID, "idle" as SessionState]]), T0 + 58 * M, a);
-    t.setClock(T0 + 58 * M);
+    t.ramp(T0 + 58 * M);
     await t.ar.sweep();
     expect(t.start).toHaveBeenCalledTimes(1);
   });
@@ -196,17 +237,15 @@ describe("K6 失敗", () => {
   it("failed のあと 60 分以内は再試行せず、60 分たてば再試行する", async () => {
     const t = make({ phase: "failed" });
     t.idleFor(30 * M, 25 * H);
-    await t.ar.sweep(); // start
+    await t.ar.sweep(); // start。失敗は onSettled で届く
     expect(t.start).toHaveBeenCalledTimes(1);
-    await t.ar.sweep(); // 失敗を読む
     const failAt = t.getClock();
-    const keep = (at: number): void => { t.ar.sample(new Map([[ID, "idle" as SessionState]]), at, t.agents(25 * H)); t.setClock(at); };
-    keep(failAt + 5 * M);
+    t.ramp(failAt + 5 * M);
     await t.ar.sweep();
-    keep(failAt + 59 * M);
+    t.ramp(failAt + 59 * M);
     await t.ar.sweep();
     expect(t.start).toHaveBeenCalledTimes(1);
-    keep(failAt + 61 * M);
+    t.ramp(failAt + 61 * M);
     await t.ar.sweep();
     expect(t.start).toHaveBeenCalledTimes(2);
   });
@@ -230,5 +269,144 @@ describe("K6 失敗", () => {
     await d.ar.sweep();
     await d.ar.sweep();
     expect(d.start).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("K10 一度でも引き継ぎ元になった会話は引き継がない", () => {
+  it("RelayManager が引き継ぎ元と覚えている会話は、24 時間・idle 30 分でも呼ばれない", async () => {
+    const t = make({ source: true });
+    t.idleFor(30 * M, 25 * H);
+    await t.ar.sweep();
+    expect(t.start).not.toHaveBeenCalled();
+  });
+  it("再起動の後（Set が空）でも、最後の返事が relayDir の HANDOFF.md のパスなら呼ばれない", async () => {
+    const t = make({ reply: `${RELAY_DIR}/20261129-101500-abcdef12/HANDOFF.md` });
+    t.idleFor(30 * M, 25 * H);
+    await t.ar.sweep();
+    expect(t.start).not.toHaveBeenCalled();
+  });
+  it("relayDir の外の HANDOFF.md や、ただの返事は引き継ぎの印にならない", async () => {
+    const t = make({ reply: "/other/dir/HANDOFF.md を読みました。決めることはありません。" });
+    t.idleFor(30 * M, 25 * H);
+    await t.ar.sweep();
+    expect(t.start).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("K11 閉じる直前の見直し（closeGuard）", () => {
+  /** 見回りで start まで進めたあと、閉じる直前の状態に変えて guard を呼ぶ */
+  const guardOf = async (o: Opts, later?: { table?: PsAgeRow[] | "unreadable" }): Promise<boolean> => {
+    const t = make({ ...o, phase: "handoff" });
+    t.idleFor(30 * M, 25 * H);
+    await t.ar.sweep();
+    const guard = t.opts()?.closeGuard;
+    if (guard === undefined) throw new Error("closeGuard missing");
+    if (later?.table !== undefined) t.setTable(later.table);
+    return guard();
+  };
+  it("全部そろっていれば true", async () => {
+    expect(await guardOf({})).toBe(true);
+  });
+  it("busy（checkInput が ok でない・Claude がいない）なら false", async () => {
+    const t = make({ phase: "handoff" });
+    t.idleFor(30 * M, 25 * H);
+    await t.ar.sweep();
+    t.setCheck({ ok: false, hasClaude: true });
+    expect(await t.opts()?.closeGuard?.()).toBe(false);
+    t.setCheck({ ok: true, hasClaude: false });
+    expect(await t.opts()?.closeGuard?.()).toBe(false);
+    t.setCheck({ ok: true, hasClaude: true });
+    expect(await t.opts()?.closeGuard?.()).toBe(true);
+  });
+  it("打ちかけの字がある（peekInput が ok でない）なら false", async () => {
+    const t = make({ phase: "handoff" });
+    t.idleFor(30 * M, 25 * H);
+    await t.ar.sweep();
+    t.setPeek({ ok: false });
+    expect(await t.opts()?.closeGuard?.()).toBe(false);
+  });
+  it("61 秒の子の命令があれば false。59 秒なら true", async () => {
+    expect(await guardOf({}, { table: [...BASE_TABLE, row(200, CLAUDE_PID, 61_000, "sleep")] })).toBe(false);
+    expect(await guardOf({}, { table: [...BASE_TABLE, row(200, CLAUDE_PID, 59_000, "sleep")] })).toBe(true);
+  });
+  it("送信予約が入っていれば false", async () => {
+    const t = make({ phase: "handoff" });
+    t.idleFor(30 * M, 25 * H);
+    await t.ar.sweep();
+    const guard = t.opts()?.closeGuard;
+    expect(await guard?.()).toBe(true);
+    t.setPending(true);
+    expect(await guard?.()).toBe(false);
+  });
+  it("表が読めない・入力の判定が throw したら false", async () => {
+    expect(await guardOf({}, { table: "unreadable" })).toBe(false);
+  });
+});
+
+describe("K12 標本の間が gapLimit を超えたら数え直す", () => {
+  it("gapLimit を超える間（スリープ明け）の標本では idle を 0 から数え直し、呼ばれない", async () => {
+    const t = make();
+    t.idleFor(20 * M, 25 * H);
+    t.sampleAt(T0 + 20 * M + TIMINGS.gapLimitMs + 1);
+    t.ramp(T0 + 45 * M);
+    await t.ar.sweep();
+    expect(t.start).not.toHaveBeenCalled();
+  });
+  it("ちょうど gapLimit の間隔（1 分刻み）の標本は数え直さず、30 分で呼ばれる", async () => {
+    const t = make();
+    t.idleFor(30 * M, 25 * H);
+    await t.ar.sweep();
+    expect(t.start).toHaveBeenCalledTimes(1);
+  });
+  it("gapLimit は routine-closer の式（agentsPollMs の 5 倍・下限 60 秒）", () => {
+    expect(gapLimitMsFor(3000)).toBe(60_000);
+    expect(gapLimitMsFor(20_000)).toBe(100_000);
+  });
+});
+
+describe("K13 切られた返事は引き継がない", () => {
+  it("返事が 64KiB で切られていれば呼ばれない", async () => {
+    const t = make({ truncated: true });
+    t.idleFor(30 * M, 25 * H);
+    await t.ar.sweep();
+    expect(t.start).not.toHaveBeenCalled();
+  });
+  it("切られていなければ呼ばれる", async () => {
+    const t = make({ truncated: false });
+    t.idleFor(30 * M, 25 * H);
+    await t.ar.sweep();
+    expect(t.start).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("K14 見回りの間隔に結果の読みが縛られない", () => {
+  it("見回り 15 分の設定で、記録が消えたあとに done が届いても失敗と読まず、再試行もしない", async () => {
+    const t = make({ phase: "handoff", timings: { sweepMs: 15 * M } });
+    t.idleFor(30 * M, 25 * H);
+    await t.ar.sweep();
+    expect(t.start).toHaveBeenCalledTimes(1);
+    // 10 分の記録保持を超える 15 分ごとの見回りの間も、動いている間は二重に始めない
+    t.ramp(T0 + 45 * M);
+    await t.ar.sweep();
+    t.ramp(T0 + 60 * M);
+    await t.ar.sweep();
+    expect(t.start).toHaveBeenCalledTimes(1);
+    t.opts()?.onSettled?.("done");
+    t.ramp(T0 + 200 * M);
+    await t.ar.sweep();
+    expect(t.start).toHaveBeenCalledTimes(1);
+  });
+  it("failed が届けば、60 分あとに再試行する", async () => {
+    const t = make({ phase: "handoff", timings: { sweepMs: 15 * M } });
+    t.idleFor(30 * M, 25 * H);
+    await t.ar.sweep();
+    t.ramp(T0 + 45 * M);
+    t.opts()?.onSettled?.("failed");
+    t.ramp(T0 + 100 * M);
+    await t.ar.sweep();
+    expect(t.start).toHaveBeenCalledTimes(1);
+    t.ramp(T0 + 106 * M);
+    await t.ar.sweep();
+    expect(t.start).toHaveBeenCalledTimes(2);
   });
 });

@@ -5,7 +5,7 @@ import type { SessionState } from "./agents.ts";
 import { nextIdleMs, PO_QUESTION_MARK, replyVerdict } from "./idle-judge.ts";
 import type { PsAgeRow } from "./process-tree.ts";
 import { descendantPids } from "./process-tree.ts";
-import type { RelayPhase } from "./relay.ts";
+import type { RelayStartOpts } from "./relay.ts";
 
 export interface AutoRelayTimings {
   /** Claude が動き始めてからこれ以上 */
@@ -18,6 +18,8 @@ export interface AutoRelayTimings {
   retryMs: number;
   /** 子の命令がこれより長く生きていれば引き継がない */
   childMinAgeMs: number;
+  /** 標本の間がこれを超えたら idle を 0 から数え直す（routine-closer の gapLimitMsFor と同じ式の値） */
+  gapLimitMs: number;
 }
 
 export interface AutoRelayDeps {
@@ -25,14 +27,20 @@ export interface AutoRelayDeps {
   now: () => number;
   /** アプリのセッション id から、Claude 側の sessionId と終了済みかを引く。無ければ undefined */
   session: (id: string) => { claudeSessionId?: string; exited: boolean } | undefined;
-  /** その Claude セッションの最後の返答（assistant）の本文。1 件も無ければ null */
-  lastReply: (claudeSessionId: string) => string | null;
+  /** その Claude セッションの最後の返答（assistant）。1 件も無ければ null。truncated は記録の時点で 64KiB に切られている */
+  lastReply: (claudeSessionId: string) => { text: string; truncated: boolean } | null;
+  /** 一度でも引き継ぎ元になった会話か（RelayManager が覚える） */
+  wasRelaySource: (id: string) => boolean;
+  /** 返事が relayDir の HANDOFF.md のパスを含むか（再起動の後の、手動で引き継いだ会話の印） */
+  isHandoffReply: (reply: string) => boolean;
   hasPendingWork: (id: string) => boolean;
+  /** 入力待ちか（hasClaude も） */
+  checkInput: (id: string) => Promise<{ ok: boolean; hasClaude: boolean }>;
+  /** 打ちかけの字が無いか */
+  peekInput: (id: string) => Promise<{ ok: boolean }>;
   /** ps の pid・ppid・年齢・comm。読めなければ throw */
   readAges: () => Promise<PsAgeRow[]>;
-  start: (id: string, opts: { auto: true }) => Promise<{ relayId: string }>;
-  /** 引き継ぎの今の段階。記録が消えていれば undefined */
-  relayPhase: (relayId: string) => RelayPhase | undefined;
+  start: (id: string, opts: RelayStartOpts & { auto: true }) => Promise<{ relayId: string }>;
 }
 
 interface Tracked {
@@ -48,7 +56,8 @@ const baseName = (comm: string): string => comm.slice(comm.lastIndexOf("/") + 1)
 
 export class AutoRelay {
   private readonly tracked = new Map<string, Tracked>();
-  private readonly inflight = new Map<string, string>();
+  /** 引き継ぎが動いている会話（結果は start の onSettled で届く） */
+  private readonly inflight = new Set<string>();
   private readonly lastFailedAt = new Map<string, number>();
   /** 引き継ぎが done になった会話（閉じるのに失敗して残っても、2 度目はしない） */
   private readonly relayed = new Set<string>();
@@ -65,7 +74,9 @@ export class AutoRelay {
       if (agent === undefined) { this.tracked.delete(id); continue; }
       const prev = this.tracked.get(id) ?? { prevAt: null, prevIdle: false, idleMs: 0, startedAt: agent.startedAt, pid: agent.pid };
       const idle = state === "idle";
-      prev.idleMs = nextIdleMs(prev, idle, at);
+      // スリープ明けなど標本の間が空きすぎたら、idle を 0 から数え直す（routine-closer と同じ）
+      const gapped = prev.prevAt !== null && at - prev.prevAt > this.deps.timings.gapLimitMs;
+      prev.idleMs = gapped ? 0 : nextIdleMs(prev, idle, at);
       prev.prevIdle = idle;
       prev.prevAt = at;
       prev.startedAt = agent.startedAt;
@@ -85,23 +96,20 @@ export class AutoRelay {
     this.timer = null;
   }
 
-  /** 動いている引き継ぎの結果を読み、失敗なら時刻を控える */
-  private settle(): void {
-    for (const [sessionId, relayId] of [...this.inflight]) {
-      const phase = this.deps.relayPhase(relayId);
-      if (phase === "done") { this.inflight.delete(sessionId); this.relayed.add(sessionId); continue; }
-      if (phase === "handoff" || phase === "launching" || phase === "sending") continue;
-      // failed、または記録が消えた（判断できない）→ 失敗として数える
-      this.inflight.delete(sessionId);
-      this.lastFailedAt.set(sessionId, this.deps.now());
-    }
+  /** RelayManager から届いた結果。done は 2 度目をしない印、failed は時刻を控える（一覧は読まない） */
+  private settled(sessionId: string, phase: "done" | "failed"): void {
+    this.inflight.delete(sessionId);
+    if (phase === "done") this.relayed.add(sessionId);
+    else this.lastFailedAt.set(sessionId, this.deps.now());
   }
 
   private replyOk(claudeSessionId: string | undefined): boolean {
     if (claudeSessionId === undefined) return false;
     const reply = this.deps.lastReply(claudeSessionId);
-    if (reply === null || replyVerdict(reply) !== "close") return false;
-    return !PO_QUESTION_MARK.test(reply);
+    if (reply === null || reply.truncated) return false;
+    if (this.deps.isHandoffReply(reply.text)) return false;
+    if (replyVerdict(reply.text) !== "close") return false;
+    return !PO_QUESTION_MARK.test(reply.text);
   }
 
   /** Claude の pid の子孫（自身を除く）に、長く生きている命令が 1 つも無いとき true。表が読めなければ false */
@@ -118,15 +126,31 @@ export class AutoRelay {
     return true;
   }
 
+  /** 閉じる直前の見直し。見回りと同じ条件を取り直し、1 つでも外れる・判断できなければ false */
+  private async closeGuard(id: string): Promise<boolean> {
+    try {
+      const info = this.deps.session(id);
+      const t = this.tracked.get(id);
+      if (info === undefined || info.exited || t === undefined) return false;
+      if (this.deps.hasPendingWork(id)) return false;
+      const verdict = await this.deps.checkInput(id);
+      if (!verdict.ok || !verdict.hasClaude) return false;
+      if (!(await this.deps.peekInput(id)).ok) return false;
+      if (this.deps.hasPendingWork(id)) return false;
+      return this.childrenQuiet(t.pid, await this.deps.readAges());
+    } catch {
+      return false;
+    }
+  }
+
   /** 見回り 1 回。条件を全部満たす会話だけ start を呼ぶ */
   async sweep(): Promise<void> {
-    this.settle();
     const { timings, now } = this.deps;
     const at = now();
     let table: PsAgeRow[] | null | undefined;
     for (const [id, t] of [...this.tracked]) {
       try {
-        if (this.inflight.has(id) || this.relayed.has(id)) continue;
+        if (this.inflight.has(id) || this.relayed.has(id) || this.deps.wasRelaySource(id)) continue;
         const info = this.deps.session(id);
         if (info === undefined || info.exited) { this.tracked.delete(id); continue; }
         if (at - t.startedAt < timings.ageMs) continue;
@@ -137,11 +161,13 @@ export class AutoRelay {
         if (this.deps.hasPendingWork(id)) continue;
         if (table === undefined) table = await this.deps.readAges().catch(() => null);
         if (table === null || !this.childrenQuiet(t.pid, table)) continue;
+        // 結果が start の戻りより先に届いても取りこぼさないよう、呼ぶ前に動いている印を付ける
+        this.inflight.add(id);
         try {
-          const { relayId } = await this.deps.start(id, { auto: true });
-          this.inflight.set(id, relayId);
+          await this.deps.start(id, { auto: true, closeGuard: () => this.closeGuard(id), onSettled: (phase) => this.settled(id, phase) });
         } catch (e) {
           // 受付で断られた（入力待ちでない・席が無い等）。失敗として数え、60 分は試さない
+          this.inflight.delete(id);
           this.lastFailedAt.set(id, now());
           console.warn("auto-relay: start refused:", e instanceof Error ? e.message : e);
         }

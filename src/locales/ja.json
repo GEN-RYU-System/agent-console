@@ -114,6 +114,7 @@
       "failedTitle": "引き継ぎが止まりました",
       "dismiss": "閉じる",
       "autoDone": "「{{old}}」を「{{new}}」へ自動で引き継ぎ、古い会話を閉じました",
+      "autoKept": "「{{old}}」を「{{new}}」へ自動で引き継ぎました。古い会話は作業中のため閉じていません",
       "failed": {
         "send_failed": "「{{name}}」に文を送れませんでした",
         "handoff_timeout": "「{{name}}」の引き継ぎ書が時間内にできませんでした",

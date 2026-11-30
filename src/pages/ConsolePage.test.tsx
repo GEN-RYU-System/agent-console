@@ -280,6 +280,27 @@ describe("ConsolePage auto relay notice (K3 screen side)", () => {
     fireEvent.click(within(box).getByRole("button", { name: "閉じる" }));
     await waitFor(() => expect(screen.queryByTestId("relay-auto-done")).toBeNull());
   });
+  it("K11 auto と keptOld の relay だけ、古い会話を閉じていない info の知らせを出し、閉じるボタンで消える", async () => {
+    fetchState.mockResolvedValue({
+      ...state,
+      relays: [
+        { relayId: "r1", oldSessionId: "s1", oldName: "設計 5", newName: "設計 6", phase: "done", newSessionId: "s2", auto: true, keptOld: true },
+        { relayId: "r2", oldSessionId: "s1", oldName: "閉 1", newName: "閉 2", phase: "done", newSessionId: "s3", auto: true, closedOld: true },
+        { relayId: "r3", oldSessionId: "s1", oldName: "手動 1", newName: "手動 2", phase: "done", newSessionId: "s4" },
+      ],
+    });
+    render(<ConsolePage />);
+    const box = await screen.findByTestId("relay-auto-kept");
+    expect(box.textContent).toContain("「設計 5」を「設計 6」へ自動で引き継ぎました。古い会話は作業中のため閉じていません");
+    expect(screen.getAllByTestId("relay-auto-kept")).toHaveLength(1);
+    expect(screen.getAllByTestId("relay-auto-done")).toHaveLength(1);
+    fireEvent.click(within(box).getByRole("button", { name: "閉じる" }));
+    await waitFor(() => expect(screen.queryByTestId("relay-auto-kept")).toBeNull());
+  });
+  it("キー ac.relay.autoKept が ja.json にある", () => {
+    const ja = JSON.parse(readFileSync("src/locales/ja.json", "utf8")) as { ac: { relay: { autoKept: string } } };
+    expect(ja.ac.relay.autoKept).toBe("「{{old}}」を「{{new}}」へ自動で引き継ぎました。古い会話は作業中のため閉じていません");
+  });
   it("キー ac.relay.autoDone が ja.json にある", () => {
     const ja = JSON.parse(readFileSync("src/locales/ja.json", "utf8")) as { ac: { relay: { autoDone: string } } };
     expect(ja.ac.relay.autoDone).toBe("「{{old}}」を「{{new}}」へ自動で引き継ぎ、古い会話を閉じました");

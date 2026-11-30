@@ -31,7 +31,7 @@ import { RoutineService, RoutineStore } from "./routines.ts";
 import { ScheduleGate } from "./schedule-gate.ts";
 import { ReservationService, ReservationStore } from "./reservations.ts";
 import { ScheduleItemService, ScheduleItemStore } from "./schedule-items.ts";
-import { RelayManager, resolveRelayDir } from "./relay.ts";
+import { RelayManager, mentionsHandoff, resolveRelayDir } from "./relay.ts";
 import { setupReserveToken } from "./reserve-token.ts";
 import { DiscordIntake, type CaseLauncher } from "./discord-intake.ts";
 import { osascriptSender } from "./notify.ts";
@@ -104,7 +104,9 @@ async function main(): Promise<void> {
   // Discord の受け口は本番のポートのときだけ作る（試験・自己診断が同じ dataDir を2つのサーバーで読まないため）。設定ファイルが無ければ動かない（設計 discord-pdca §4-1）
   // 順番待ちから件の窓を開く道具（activity は下で作る。呼ばれるのは起動のあとなので、そのときには揃っている）
   // 最後の返答・動いている担当の数（件の窓・定期実行の自動クローズ・自動の引き継ぎで共通。activity は下で作る）
-  const lastReplyOf = (cid: string): string | null => { const last = activity.store.chat(cid).items.filter((c) => c.role === "assistant").at(-1); return last === undefined ? null : last.text; };
+  // 最後の返答の読み方はここ 1 か所。本文と、記録の時点で 64KiB に切られたか（truncated）を返す
+  const lastReplyDetailOf = (cid: string): { text: string; truncated: boolean } | null => { const last = activity.store.chat(cid).items.filter((c) => c.role === "assistant").at(-1); return last === undefined ? null : { text: last.text, truncated: last.truncated === true }; };
+  const lastReplyOf = (cid: string): string | null => lastReplyDetailOf(cid)?.text ?? null;
   const runningCountOf = (cid: string): number => activity.store.runningCount(cid);
   const caseLauncher: CaseLauncher = {
     open: async (name, request) => {
@@ -175,14 +177,18 @@ async function main(): Promise<void> {
       sweepMs: config.autoRelaySweepMs ?? DEFAULT_AUTO_RELAY_SWEEP_MS,
       retryMs: config.autoRelayRetryMs ?? DEFAULT_AUTO_RELAY_RETRY_MS,
       childMinAgeMs: config.autoRelayChildMinAgeMs ?? DEFAULT_AUTO_RELAY_CHILD_MIN_AGE_MS,
+      gapLimitMs: gapLimitMsFor(config.agentsPollMs),
     },
     now: () => Date.now(),
     session: (id) => { const s = sessions.get(id); return s === undefined ? undefined : { exited: s.exited, ...(s.claudeSessionId !== undefined ? { claudeSessionId: s.claudeSessionId } : {}) }; },
-    lastReply: lastReplyOf,
+    lastReply: lastReplyDetailOf,
+    wasRelaySource: (id) => relay.wasRelaySource(id),
+    isHandoffReply: (reply) => mentionsHandoff(reply, resolveRelayDir(config, process.env)),
     hasPendingWork: (id) => hub.hasPendingWork(id),
+    checkInput: (id) => hub.checkInput(id),
+    peekInput: (id) => hub.peekInput(id),
     readAges: readProcessAges,
     start: (id, opts) => relay.start(id, opts),
-    relayPhase: (relayId) => relay.list().find((v) => v.relayId === relayId)?.phase,
   });
   hub.onAgentsSampled((states, at, agents) => autoRelay.sample(states, at, agents));
   autoRelay.start();
