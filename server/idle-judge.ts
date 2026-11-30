@@ -2,6 +2,9 @@
 /** 返事にこの印があれば、人の判断待ちとして閉じずに残す */
 export const DECISION_MARK = /NEEDS_DECISION:|BLOCKED:/;
 
+/** 最後の返事にこの印があれば、PO への質問（返事待ち）。自動の引き継ぎはしない（~/kb/00-rules/chat-layout.md の返事の型 3・4） */
+export const PO_QUESTION_MARK = /決めてほしいこと|【おすすめ】/;
+
 /** idle の続きの数え方。前の標本も idle で、前の標本の時刻があるときだけ、その間を足す。それ以外は 0 */
 export function nextIdleMs(prev: { prevAt: number | null; prevIdle: boolean; idleMs: number }, idle: boolean, at: number): number {
   return idle && prev.prevIdle && prev.prevAt !== null ? prev.idleMs + (at - prev.prevAt) : 0;

@@ -60,6 +60,18 @@ export const DEFAULT_UPLOAD_MAX_BYTES = 5 * 1024 * 1024;
 export const DEFAULT_UPLOAD_MAX_KEEP = 100;
 /** 引き継ぎ書を待つ上限（30 分） */
 export const DEFAULT_RELAY_HANDOFF_TIMEOUT_MS = 30 * 60 * 1000;
+/** 自動の引き継ぎ（設計 §37-10〜§37-13）。Claude が動き始めてからこれ以上たった会話が対象（24 時間） */
+export const DEFAULT_AUTO_RELAY_AGE_MS = 24 * 60 * 60 * 1000;
+/** idle がこれ以上続いた会話だけ引き継ぐ（30 分） */
+export const DEFAULT_AUTO_RELAY_IDLE_MS = 30 * 60 * 1000;
+/** 見回りの間隔（5 分） */
+export const DEFAULT_AUTO_RELAY_SWEEP_MS = 5 * 60 * 1000;
+/** 同じ会話の自動の引き継ぎが失敗したとき、次を試すまでの間隔（60 分） */
+export const DEFAULT_AUTO_RELAY_RETRY_MS = 60 * 60 * 1000;
+/** 自動の引き継ぎが done になってから古い会話を閉じるまでの待ち（60 秒） */
+export const DEFAULT_AUTO_RELAY_CLOSE_DELAY_MS = 60 * 1000;
+/** 子の命令がこれより長く生きていれば裏の作業と見なして引き継がない（60 秒） */
+export const DEFAULT_AUTO_RELAY_CHILD_MIN_AGE_MS = 60 * 1000;
 /** git に渡す基準の名前。`-` で始まるものはオプションと読まれるので許さない。 */
 const DIFF_BASE_REF_PATTERN = /^[A-Za-z0-9_./][A-Za-z0-9_./-]*$/;
 
@@ -139,6 +151,13 @@ export interface Config {
   relayDir?: string;
   /** 引き継ぎ書ができるのを待つ上限（ms）。既定 30 分 */
   relayHandoffTimeoutMs?: number;
+  /** 自動の引き継ぎ（設計 §37）。既定は DEFAULT_AUTO_RELAY_* */
+  autoRelayAgeMs?: number;
+  autoRelayIdleMs?: number;
+  autoRelaySweepMs?: number;
+  autoRelayRetryMs?: number;
+  autoRelayCloseDelayMs?: number;
+  autoRelayChildMinAgeMs?: number;
 }
 
 const STRING_KEYS = ["salesanchorRoot", "newWorktreeScript", "ledgerLookupScript", "ledgerDir", "claudeBin"] as const;
@@ -372,6 +391,12 @@ export function parseConfig(raw: unknown): Config {
     uploadMaxKeep: parsePositive(o.uploadMaxKeep, "uploadMaxKeep", DEFAULT_UPLOAD_MAX_KEEP),
     ...(o.relayDir !== undefined ? { relayDir: parseRelayDir(o.relayDir) } : {}),
     relayHandoffTimeoutMs: parsePositive(o.relayHandoffTimeoutMs, "relayHandoffTimeoutMs", DEFAULT_RELAY_HANDOFF_TIMEOUT_MS),
+    autoRelayAgeMs: parsePositive(o.autoRelayAgeMs, "autoRelayAgeMs", DEFAULT_AUTO_RELAY_AGE_MS),
+    autoRelayIdleMs: parsePositive(o.autoRelayIdleMs, "autoRelayIdleMs", DEFAULT_AUTO_RELAY_IDLE_MS),
+    autoRelaySweepMs: parsePositive(o.autoRelaySweepMs, "autoRelaySweepMs", DEFAULT_AUTO_RELAY_SWEEP_MS),
+    autoRelayRetryMs: parsePositive(o.autoRelayRetryMs, "autoRelayRetryMs", DEFAULT_AUTO_RELAY_RETRY_MS),
+    autoRelayCloseDelayMs: parsePositive(o.autoRelayCloseDelayMs, "autoRelayCloseDelayMs", DEFAULT_AUTO_RELAY_CLOSE_DELAY_MS),
+    autoRelayChildMinAgeMs: parsePositive(o.autoRelayChildMinAgeMs, "autoRelayChildMinAgeMs", DEFAULT_AUTO_RELAY_CHILD_MIN_AGE_MS),
   };
 }
 
