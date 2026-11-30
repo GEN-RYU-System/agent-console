@@ -760,3 +760,15 @@ KGI（最終の判定。便0では測らない）: PO が同じ操作（打鍵�
   7. closeGuard に「古い会話の最後の返事が、まだ引き継ぎ書のパスの返事であること」を足す: lastReply が null でなく、truncated でなく、isHandoffReply（mentionsHandoff と同じ判定）が true。引き継ぎの指示は「パスだけを返答」（server/relay.ts:128）なので、待ちの間にやり取りがあれば最後の返事が変わり、閉じずに keptOld の知らせを出す。Claude がパスを ~ に縮めた・返事の記録がまだ届いていない場合も閉じない側になる（審査の未確認点もこれで閉じない側に入る）。判定は既存の deps（lastReply・isHandoffReply・session の claudeSessionId）だけを使い、新しい読み方を作らない。
   8. 試験の名前と中身を合わせる: checkInput が throw する場合の試験を足す（false になる）。
 - 受入条件に足す: K15 auto で done の後、待ちの間に最後の返事がパスでない返事（例「どちらにしますか【おすすめ】」）・truncated・null に変わったら closeGuard は false。パスの返事のままなら true。checkInput の throw で false。
+
+### 37-18 第3回の CI の失敗と直し（2026-11-30・PR #113 HEAD 49ce7470・CI 2 本 fail）
+- 【事実】CI run 46382216538 で 1 件だけ落ちた: tests/unit/auto-relay.test.ts:450「K14 … failed が届けば、60 分あとに再試行する」`expected "vi.fn()" to be called 2 times, but got 1 times`（ubuntu・macos とも。ほかの 2632 件は合格）。
+- 【事実】原因: 第3回で試験の作り物の start が、phase "handoff" のとき最後の返事を引き継ぎ書のパスに置き換えるようになった（同ファイル:51-54）。そのため 60 分後の見回りで replyOk の isHandoffReply（server/auto-relay.ts の replyOk）が働き、再試行しない。製品のコードは正しく動いている。
+- 【事実】本当の動き: 受付を通った引き継ぎは、done でも failed でも RelayManager が引き継ぎ元として覚える（§37-16 判断1(a)・server/relay.ts の sources）。sweep は wasRelaySource が true の会話を飛ばす（auto-relay.ts の sweep 冒頭）。よって受付後の failed は二度と自動で試さない。60 分の RETRY が効くのは受付で断られた（start が throw した）ときだけ（auto-relay.ts の catch）。
+- 【事実】試験の作り物の wasRelaySource は `o.source ?? false` の決め打ちなので、K6「failed のあと … 60 分たてば再試行する」（:240）と K14「failed が届けば、60 分あとに再試行する」（:439）は、本番では起きない動きを合格させていた。
+- 判断（Opus・技術の判断。引き継がない側へ倒す今の製品の動きに試験を合わせる。製品のコードは変えない）:
+  9. 試験の作り物の wasRelaySource を、RelayManager と同じく「start が throw せずに戻った会話 id」を覚える Set で返す（`o.source` が指定されればそれを優先）。
+  10. K6 :240 を「受付後の failed は 61 分たっても再試行しない」に、K14 :439 を「見回り 15 分でも failed が届けば inflight が外れ、引き継ぎ元なので再試行しない」に直す。
+  11. K6「start が断られたとき（409）も 60 分は試さない」（:256）に、61 分たてば再試行する（2 回目が呼ばれる）確かめを足す（RETRY が効く唯一の道）。
+  12. CHANGELOG 0.57.0 の (1) の「失敗した会話は 60 分試さない」を「受付で断られた会話は 60 分試さない（受け付けた後の失敗は二度と自動で試さない）」に直す。
+- 受入条件に足す: K16 vitest 全件合格（auto-relay.test の 3 件が上の形）。製品コード（server/・src/）の差分 0 行。
