@@ -734,3 +734,20 @@ KGI（最終の判定。便0では測らない）: PO が同じ操作（打鍵�
 - 【事実】カード §2-4 (6) は pty の pid の子孫を見る。descendantPids は root 自身を含み、Claude 本体とその上のシェルも入る。24 時間を超えた会話では必ず 60 秒を超えるので、条件が常に不成立になる。
 - 【事実】Mac の `ps -axo comm=` では Claude が `claude` と `/Users/.../.local/bin/claude` の両方で出る（07:3x の実測・12 行）。comm で見分けると漏れる。
 - 判断（Opus・技術の判断）: §37-14 の標本に Claude の pid も載せ、Claude の pid の子孫（自身を除く）だけを見る（実装役の案A）。出どころは startedAt と同じ 1 回の `claude agents --json`。背景で走る命令は Claude の子孫に出る（§37-12 の実測）ので、守りたい場面は残る。
+
+### 37-16 マージ前の審査の指摘と直し（2026-11-30・PR #113 HEAD 8ea7e631・審査役 Opus は REQUEST_CHANGES）
+- 【事実】指摘1: 手動で引き継いだ古い会話は一覧に残り、最後の返事は引き継ぎ書のパスだけ（server/relay.ts:110 の指示）。replyVerdict は close で PO_QUESTION_MARK にも当たらないので、24 時間後に自動でもう一度引き継がれ、同じ次の一手から新しい会話が 2 つ動く。`relayed` は自動の done だけ・メモリだけ（server/auto-relay.ts:92・再起動で消える）。
+- 【事実】指摘2: 閉じる前の 60 秒の待ちのあと、見直すのは gone と hasPendingWork だけ（relay.ts:287-292）。待ちの間に PO が古いタブで指示を送った・裏の命令が始まった場合も閉じる（sessions.close は SIGHUP→SIGKILL）。
+- 【事実】指摘3: 結果は relay.list() を見回りのはじめに読む（auto-relay.ts:89-97）。記録は 10 分で消え（relay.ts:57）、見回りの間隔は設定で変えられるので、10 分を超える設定では done を失敗と読み違える。
+- 【事実】指摘4: routine-closer は標本の間が gapLimitMsFor(agentsPollMs)（routine-closer.ts:35）を超えたら数え直す（スリープ明け）。auto-relay は数え直さない（§37-10 の「routine-closer と同じ数え方」と食い違い）。
+- 【事実】指摘5: 返事が 64KiB で切られたとき ChatItem に `truncated: true` が付く（server/activity.ts:97,491）。lastReplyOf は本文しか返さず、末尾の【おすすめ】が切れても引き継ぐ。
+- 【事実】en.json は main にも無い（`gh api repos/GEN-RYU-System/agent-console/contents/src/locales` は ja.json だけ）。カード §0・§2-7 の en の記述は誤り。ja だけで正しい。
+- 判断（Opus・技術の判断。PO の方針「返事待ちは引き継がない」「古い会話を閉じる」は変えない。どれも引き継がない側・閉じない側へ倒す）:
+  1. 一度でも引き継ぎ元になった会話は自動で引き継がない。(a) RelayManager が、受け付けた引き継ぎの元の会話 id をメモリの Set に控え（手動・自動とも、done も failed も）、`wasRelaySource(id)` で返す。(b) 再起動の後のために、最後の返事に relayDir の中の `HANDOFF.md` のパスが入っていれば引き継がない（出どころは既存の会話の記録。新しい置き場を作らない）。
+  2. 閉じる直前に、見回りと同じ条件を全部取り直す: checkInput が ok かつ hasClaude、peekInput が ok（打ちかけの字が無い）、hasPendingWork が false、Claude の子孫に CHILD_MIN_AGE より長い命令が無い。1 つでも外れたら閉じない。判定は AutoRelay が持ち（子孫の判定を 2 か所に書かない）、start の opts の `closeGuard: () => Promise<boolean>` で RelayManager に渡す。
+  3. 結果は一覧を読まず、start の opts の `onSettled(phase: "done" | "failed")` で RelayManager から受ける。記録の保持時間と見回りの間隔を結び付けない。
+  4. 標本の間が gapLimitMsFor(config.agentsPollMs) を超えたら idle を 0 から数え直す（routine-closer の式を import する。式を写さない）。
+  5. 最後の返事が切られていれば（truncated）引き継がない。index.ts の 1 か所に `{ text, truncated }` を返す読み方を作り、既存の lastReplyOf はそれを使う形にする（読み方を 2 つに分けない）。
+  6. 閉じなかったとき（2 で外れた・close が失敗）は、画面に info の知らせ「「{{old}}」を「{{new}}」へ自動で引き継ぎました。古い会話は作業中のため閉じていません」を出す（キー `ac.relay.autoKept`・RelayView に `keptOld: true`）。古い会話は残し、1 により二度目の引き継ぎはしない。
+- 受入条件に足す: K10 手動で引き継いだ古い会話は 24 時間・idle 30 分でも呼ばれない（Set が空の再起動の後でも、最後の返事が HANDOFF.md のパスなら呼ばれない）。K11 待ちの間に busy・打ちかけの字・61 秒の子・送信予約のどれかになったら close は呼ばれず keptOld が付き知らせが出る。K12 標本の間が gapLimit を超えたら数え直す。K13 切られた返事なら呼ばれない。K14 見回り 15 分の設定でも done を失敗と読まない。
+- 自己審査（同一 AI・独立した審査ではない）: どの直しも条件を足すだけで、引き継ぐ場面・閉じる場面を増やさない。新しいファイルの置き場・表は作らない。新しい画面の部品は作らず、Callout・Button と t() のキー 1 つ。

@@ -3,6 +3,7 @@
 - 設計: docs/handoff/terminal-smooth/design.md §37（§37-10〜§37-13 が最終・§37-2・§37-10・§37-13 の K1〜K9 が受入条件）
 - 作業場所: origin/main から `release/auto-relay-24h`。worktree は /Users/tanizawashingo/agent-console-wt/auto-relay。毎回 `cd` してから。コミット前に `git branch --show-current` を確かめる。
 - 実装: Claude Sonnet（クラウド）／ 審査: Claude Opus
+- 第2回（審査の指摘の直し）: 設計 §37-16 の判断 1〜6 と K10〜K14 を、同じ枝 release/auto-relay-24h（PR #113）に足す。en.json は作らない（main にも無い）。版は 0.57.0 のまま。
 
 ## 0. 約束
 - 推測しない。カードと実物が食い違う・カードに無い判断 → NEEDS_DECISION: で止まる。フックで止まったら言い換えず BLOCKED:。
