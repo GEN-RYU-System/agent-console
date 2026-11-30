@@ -133,6 +133,10 @@ export class AutoRelay {
       const t = this.tracked.get(id);
       if (info === undefined || info.exited || t === undefined) return false;
       if (this.deps.hasPendingWork(id)) return false;
+      // 待ちの間にやり取りがあれば最後の返事はパスでなくなる。その古い会話は閉じない
+      if (info.claudeSessionId === undefined) return false;
+      const reply = this.deps.lastReply(info.claudeSessionId);
+      if (reply === null || reply.truncated || !this.deps.isHandoffReply(reply.text)) return false;
       const verdict = await this.deps.checkInput(id);
       if (!verdict.ok || !verdict.hasClaude) return false;
       if (!(await this.deps.peekInput(id)).ok) return false;

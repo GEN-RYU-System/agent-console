@@ -13,6 +13,7 @@ const TIMINGS = { ageMs: 24 * H, idleMs: 30 * M, sweepMs: 5 * M, retryMs: 60 * M
 const ID = "s1";
 const CLAUDE_PID = 100;
 const RELAY_DIR = "/work/relay";
+const HANDOFF_PATH = `${RELAY_DIR}/20261129-101500-abcdef12/HANDOFF.md`;
 
 interface Opts {
   reply?: string | null;
@@ -38,11 +39,16 @@ const make = (o: Opts = {}) => {
   let startedAtAgo = 25 * H;
   let captured: RelayStartOpts | undefined;
   let pending = o.pending ?? false;
+  let reply: string | null = "reply" in o ? (o.reply as string | null) : "完了しました。決めることはありません。";
+  let truncated = o.truncated ?? false;
   let check = o.check ?? { ok: true, hasClaude: true };
+  let checkThrows = false;
   let peek = o.peek ?? { ok: true };
   let table: PsAgeRow[] | "unreadable" = o.table ?? BASE_TABLE;
   const start = vi.fn(async (_id: string, opts: RelayStartOpts) => {
     captured = opts;
+    // 引き継ぎの指示を受けた Claude は「パスだけ」を返す
+    if (o.phase === "handoff") { reply = HANDOFF_PATH; truncated = false; }
     if (o.startThrows) throw new Error("not idle");
     const phase = "phase" in o ? o.phase : "failed";
     if (phase === "done" || phase === "failed") opts.onSettled?.(phase);
@@ -52,14 +58,11 @@ const make = (o: Opts = {}) => {
     timings: { ...TIMINGS, ...o.timings },
     now: () => clock,
     session: () => ({ exited: false, ...("claudeSessionId" in o ? (o.claudeSessionId !== undefined ? { claudeSessionId: o.claudeSessionId } : {}) : { claudeSessionId: "c1" }) }),
-    lastReply: () => {
-      const text = "reply" in o ? (o.reply as string | null) : "完了しました。決めることはありません。";
-      return text === null ? null : { text, truncated: o.truncated ?? false };
-    },
+    lastReply: () => (reply === null ? null : { text: reply, truncated }),
     wasRelaySource: () => o.source ?? false,
     isHandoffReply: (r) => mentionsHandoff(r, RELAY_DIR),
     hasPendingWork: () => pending,
-    checkInput: async () => check,
+    checkInput: async () => { if (checkThrows) throw new Error("check failed"); return check; },
     peekInput: async () => peek,
     readAges: async () => { if (table === "unreadable") throw new Error("ps failed"); return table; },
     start,
@@ -86,7 +89,7 @@ const make = (o: Opts = {}) => {
     lastAt = at;
     clock = at;
   };
-  return { ar, start, idleFor, ramp, sampleAt, setPending: (v: boolean) => { pending = v; }, setCheck: (v: { ok: boolean; hasClaude: boolean }) => { check = v; }, setPeek: (v: { ok: boolean }) => { peek = v; }, setTable: (v: PsAgeRow[] | "unreadable") => { table = v; }, setClock: (t: number) => { clock = t; }, getClock: () => clock, agents, opts: () => captured };
+  return { ar, start, idleFor, ramp, sampleAt, setPending: (v: boolean) => { pending = v; }, setReply: (text: string | null, trunc = false) => { reply = text; truncated = trunc; }, setCheck: (v: { ok: boolean; hasClaude: boolean }) => { check = v; }, setCheckThrows: (v: boolean) => { checkThrows = v; }, setPeek: (v: { ok: boolean }) => { peek = v; }, setTable: (v: PsAgeRow[] | "unreadable") => { table = v; }, setClock: (t: number) => { clock = t; }, getClock: () => clock, agents, opts: () => captured };
 };
 
 describe("K5 24 時間・idle 30 分", () => {
@@ -340,6 +343,43 @@ describe("K11 閉じる直前の見直し（closeGuard）", () => {
   });
   it("表が読めない・入力の判定が throw したら false", async () => {
     expect(await guardOf({}, { table: "unreadable" })).toBe(false);
+  });
+});
+
+describe("K15 閉じる直前に最後の返事がまだ引き継ぎ書のパスであること", () => {
+  const start = async () => {
+    const t = make({ phase: "handoff" });
+    t.idleFor(30 * M, 25 * H);
+    await t.ar.sweep();
+    return t;
+  };
+  it("パスの返事のままなら true", async () => {
+    const t = await start();
+    expect(await t.opts()?.closeGuard?.()).toBe(true);
+  });
+  it("パスでない返事（【おすすめ】付き）に変わったら false", async () => {
+    const t = await start();
+    t.setReply("どちらにしますか【おすすめ】A です");
+    expect(await t.opts()?.closeGuard?.()).toBe(false);
+  });
+  it("返事が切られていたら false", async () => {
+    const t = await start();
+    t.setReply(HANDOFF_PATH, true);
+    expect(await t.opts()?.closeGuard?.()).toBe(false);
+  });
+  it("返事が null なら false", async () => {
+    const t = await start();
+    t.setReply(null);
+    expect(await t.opts()?.closeGuard?.()).toBe(false);
+  });
+  it("checkInput が throw したら false", async () => {
+    const t = make({ phase: "handoff" });
+    t.idleFor(30 * M, 25 * H);
+    await t.ar.sweep();
+    const guard = t.opts()?.closeGuard;
+    expect(await guard?.()).toBe(true);
+    t.setCheckThrows(true);
+    expect(await guard?.()).toBe(false);
   });
 });
 
