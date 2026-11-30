@@ -699,3 +699,20 @@ KGI（最終の判定。便0では測らない）: PO が同じ操作（打鍵�
 - 判定: APPROVE（実装カード発行可）。条件: カード §1 の点検で「裏の作業のある Claude の状態」を確かめ、idle と出たら止まる。
 - 根拠: 使う部品（startedAt・idle の標本・relay.start・sessions.close・Callout）はすべて origin/main 2200624 に実物がある（上の行番号）。新しく作るのは見回りと「done の後に閉じる」だけ。
 - 実装カード: docs/handoff/terminal-smooth/card-auto-relay.md。PO の実装承認は未。
+
+### 37-12 実装承認の後の事実確認（2026-11-30・PO「1,推測は禁止して…分からないことは聞いてくれ。確立したなら進める。」）
+- 手元の試験（試験用 socket で Claude を起動し、裏で sleep を動かして状態を読む）は、信頼の確認を通す操作が consent-guard に止められた。言い換えていない。試験用の Claude は止めた（tmux の ac-smooth0b-test は残っていない）。
+- 代わりの根拠（公式・Context7 /websites/code_claude、2026-11-30 取得）:
+  - env-vars `CLAUDE_CODE_BG_TASKS_REPORT_RUNNING`: 既定では裏の担当（background agent）や workflow が動く間は running を出し続ける。「Background shell commands, such as a dev server, don't hold the running status.」→ 裏の命令（Bash の裏実行）が残っていても status は idle になる。
+  - self-hosted-environments-deploy「Some sessions don't count as idle」: 番が終わった後・利用者の返事を待つ間は idle に数える。→ 文で質問して PO の返事を待っている会話も idle。`waitingFor: input needed` は Claude の質問の道具（選択式）を使ったときだけ。
+- 本物の会話の Claude の下の命令（読むだけ・14:5x、ps と claude agents --json）:
+  - 裏の命令は `/bin/zsh -c source ~/.claude/shell-snapshots/snapshot-zsh-….sh …` の子として見える（例: 74064 の下に 27 分・30 分動く zsh→Python、`gh pr checks 5874 --watch`）。
+  - 短い子: `caffeinate -i -t 300`（最大 5 分）、statusline.sh・各フック（数秒）、defunct。
+  - MCP の常駐の子は、13 個のどの Claude の下にも無かった。
+  - 裏の命令を持つ Claude で status が idle のものは、この 1 回の読みでは 0 個（持つものはみな busy）。公式の説明では idle になり得る。
+- 設計の訂正:
+  1. 【訂正】§37-10 と PO への説明で「確認待ちの会話は引き継がない」とした。実際は、文で質問して返事を待つ会話は idle なので引き継ぎの対象になる。→ PO に聞く（§37-13）。
+  2. 追加の条件: 古い Claude の子孫に、60 秒より長く生きている命令（caffeinate と defunct を除く）が 1 つでもあれば、引き継がない。外れても引き継ぎが遅れるだけで、裏の作業は止めない側に倒れる。process-tree.ts の readProcessTable は pid・ppid・rss・%cpu だけ（server/process-tree.ts:6-24,62-65）なので、etime と comm の列を足す。
+  3. 配線の SSOT: 24 時間・30 分などの値は server/config.ts に既定値（DEFAULT_RELAY_HANDOFF_TIMEOUT_MS と同じ形 server/config.ts:62,141,374）で置き、ほかへ書かない。idle の数え方は server/idle-judge.ts の nextIdleMs を使い、新しく書かない。状態は新しいファイルや表に持たず、サーバーのメモリの中だけ（再起動で数え直し＝引き継ぎが遅れる側）。
+  4. 知らせ: Callout は @sa/components/Callout（src/pages/ConsolePage.tsx:5）の variant="info"（同ファイルの restoreNotices で使用中）。新しい部品・色の直書きはしない。引き継ぎの記録は 10 分で消える（server/relay.ts:51 doneKeepMs 600000）ので、知らせも 10 分で消える。
+- 自己審査 3: REVISE（§37-13 の PO 回答待ち）。
