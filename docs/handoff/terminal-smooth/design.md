@@ -729,3 +729,8 @@ KGI（最終の判定。便0では測らない）: PO が同じ操作（打鍵�
 ### 37-14 実装役の点検で見つかった食い違い（2026-11-30 07:27 UTC・クラウドの実装役 NEEDS_DECISION）
 - 【事実】Hub.onAgentsSampled の listener に渡るのは states と at だけ（server/hub.ts:286-294）。startedAt は Hub の private な agents（hub.ts:170）にあり、外から読めない。detectBreaks（hub.ts:890-908）は会話ごとに agentForSession で agent を引いている。
 - 判断（Opus・技術の判断で PO の方針は変わらない）: listener に 3 つ目の引数で会話ごとの startedAt を渡す（案A）。理由: 状態と同じ 1 回の `claude agents --json` の標本から取れ、出どころが 1 つで済む（配線の SSOT）。ps の etime（案C）は別の出どころで、どの子が Claude かの見分けが新しく要る。値が無い会話は引き継がない側。
+
+### 37-15 実装役の点検で見つかった食い違い 2（2026-11-30 07:32 UTC・NEEDS_DECISION）
+- 【事実】カード §2-4 (6) は pty の pid の子孫を見る。descendantPids は root 自身を含み、Claude 本体とその上のシェルも入る。24 時間を超えた会話では必ず 60 秒を超えるので、条件が常に不成立になる。
+- 【事実】Mac の `ps -axo comm=` では Claude が `claude` と `/Users/.../.local/bin/claude` の両方で出る（07:3x の実測・12 行）。comm で見分けると漏れる。
+- 判断（Opus・技術の判断）: §37-14 の標本に Claude の pid も載せ、Claude の pid の子孫（自身を除く）だけを見る（実装役の案A）。出どころは startedAt と同じ 1 回の `claude agents --json`。背景で走る命令は Claude の子孫に出る（§37-12 の実測）ので、守りたい場面は残る。

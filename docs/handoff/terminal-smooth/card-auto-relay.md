@@ -19,9 +19,9 @@
 2. server/idle-judge.ts: `export const PO_QUESTION_MARK = /決めてほしいこと|【おすすめ】/;` を足す（PO への質問の印。~/kb/00-rules/chat-layout.md の返事の型 3・4）。DECISION_MARK と replyVerdict は変えない（定期実行の自動クローズと Discord の見張りが使う）。
 3. server/process-tree.ts: 既存の parsePsOutput・readProcessTable は変えない。新しく `readProcessAges()` を足す: `ps -axo pid=,ppid=,etime=,comm=` を読み、{pid, ppid, ageMs, comm} を返す（etime の `[[dd-]hh:]mm:ss` を ms に）。解析は純関数 `parseEtime`・`parsePsAges` に分けて試験する。
 4. server/auto-relay.ts（新規）: `AutoRelay`。Hub.onAgentsSampled の標本で、会話ごとの idle の長さを idle-judge.ts の nextIdleMs で数える（自分で式を書かない）。状態はメモリの中だけ（ファイル・表に書かない）。SWEEP ごと（unref の timer）に、次の全部を満たす会話だけ `relay.start(id, { auto: true })`:
-   (1) startedAt から AGE 以上 (2) idle が IDLE 以上 (3) 前回の失敗から RETRY 以上 (4) 最後の返事（index.ts:130 の lastReply と同じ読み方）が null でなく、replyVerdict が "close" で、PO_QUESTION_MARK に当たらない (5) hub.hasPendingWork が false (6) その会話の pty の pid の子孫（descendantPids）に、ageMs が CHILD_MIN_AGE より大きく comm が caffeinate でない命令が 1 つも無い（defunct は comm が空・`<defunct>` なので除く）。読めなければ引き継がない。
+   (1) startedAt から AGE 以上 (2) idle が IDLE 以上 (3) 前回の失敗から RETRY 以上 (4) 最後の返事（index.ts:130 の lastReply と同じ読み方）が null でなく、replyVerdict が "close" で、PO_QUESTION_MARK に当たらない (5) hub.hasPendingWork が false (6) その会話の Claude の pid（§2-4-0 の標本の pid）の子孫（descendantPids(pid) から pid 自身を除いたもの）に、ageMs が CHILD_MIN_AGE より大きく comm が caffeinate でない命令が 1 つも無い（defunct は comm が空・`<defunct>` なので除く）。pty の root・シェル・Claude 本体は数えない。comm で Claude を見分けることはしない（Mac の実物で `claude` とフルパスの両方が出るため。設計 §37-15）。読めなければ引き継がない。
    どれか 1 つでも判断できなければ引き継がない側に倒す。throw は console.warn（token・本文は書かない）で次へ。時計・標本・表の読み取りは差し替えられる形にして試験する。
-4-0. server/hub.ts（§1 の点検で分かった食い違いの直し。設計 §37-14）: `onAgentsSampled` の listener に 3 つ目の引数 `startedAt: ReadonlyMap<string, number>` を足す（アプリのセッション id → `claude agents --json` の startedAt）。detectBreaks（今の 890-908 行）で `agent?.startedAt` が数のときだけ入れる。取得失敗（emitSample(null)）のときは空の Map。既存の listener（routine-closer など）は変えない。ps の etime で年齢を代わりに取ることはしない（状態と同じ標本・同じ出どころに揃えるため）。§2-4 の (1) はこの値を使い、値が無い会話は引き継がない。
+4-0. server/hub.ts（§1 の点検で分かった食い違いの直し。設計 §37-14）: `onAgentsSampled` の listener に 3 つ目の引数 `agents: ReadonlyMap<string, { startedAt: number; pid: number }>` を足す（アプリのセッション id → `claude agents --json` の startedAt と pid）。detectBreaks（今の 890-908 行）で `agent` があり `agent.startedAt` が数のときだけ入れる。取得失敗（emitSample(null)）のときは空の Map。既存の listener（routine-closer など）は変えない。ps の etime で年齢を代わりに取ることはしない（状態と同じ標本・同じ出どころに揃えるため）。§2-4 の (1) はこの値を使い、値が無い会話は引き継がない。
 5. server/relay.ts: `start(sessionId, opts?: { auto?: boolean })`。RelayView に `auto?: boolean`・`closedOld?: boolean`。runSteps の done の後（今の 273-275 行）、auto のときだけ CLOSE_DELAY 待ち、古い会話が残っていて hub.hasPendingWork が false なら sessions.close(old.id)、成功で closedOld: true を publish。閉じる失敗は記録して古い会話を残す。手動（auto なし）の動きは変えない。doneKeepMs（50 行・10 分）は変えない。
 6. server/index.ts: RelayManager の後で AutoRelay を作り（lastReply・runningCount は 130-131 行と同じ式を関数にまとめて両方から使う。3 か所目の写しを作らない）、onAgentsSampled に標本を渡し、停止時に止める。
 7. src/pages/ConsolePage.tsx: `auto && closedOld` の relay を `@sa/components/Callout` の variant="info" で出す（失敗の知らせ 455-470 と同じ形・閉じるボタンは `@sa/components/Button`）。新しい部品・CSS・色の直書きはしない。キー `ac.relay.autoDone`（ja:「「{{old}}」を「{{new}}」へ自動で引き継ぎ、古い会話を閉じました」、en:「Relayed "{{old}}" to "{{new}}" automatically and closed the old conversation」）。
@@ -31,7 +31,7 @@
 - K5 24h 超・idle 30 分 → 見回り 1 回で start が呼ばれる。23h59m や idle 29 分では呼ばれない。
 - K7 busy / waiting は 24h 超でも呼ばれない。idle が途中で busy になったら数え直し。
 - K8 最後の返事に「決めてほしいこと」か「【おすすめ】」か NEEDS_DECISION: がある・返事が無い → 呼ばれない。「決めることはありません」だけなら呼ばれる。
-- K9 子孫に 61 秒の命令がある → 呼ばれない。caffeinate だけ・59 秒の命令だけ・defunct だけ → 呼ばれる。表が読めない → 呼ばれない。parseEtime の `05`・`01:02`・`1-02:03:04` 形。
+- K9 Claude の pid の子孫に 61 秒の命令がある → 呼ばれない。Claude 本体・その上のシェルが 24 時間でも、子孫が無ければ → 呼ばれる。caffeinate だけ・59 秒の命令だけ・defunct だけ → 呼ばれる。表が読めない → 呼ばれない。parseEtime の `05`・`01:02`・`1-02:03:04` 形。
 - K6 failed のとき close が呼ばれない。60 分以内は再試行しない。
 - K3 auto で done → 60 秒後に close が 1 回。手動の done では close が呼ばれない。送信予約が残っていれば閉じない。
 - 設定: 6 つの値が既定のまま読め、正でない値は既存の parsePositive と同じ扱い。
