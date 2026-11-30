@@ -2,7 +2,7 @@ import { mkdir, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { ACCOUNT_LOGIN_ROLE_ID, DEFAULT_RELAY_HANDOFF_TIMEOUT_MS, type Config } from "./config.ts";
+import { ACCOUNT_LOGIN_ROLE_ID, DEFAULT_AUTO_RELAY_CLOSE_DELAY_MS, DEFAULT_RELAY_HANDOFF_TIMEOUT_MS, type Config } from "./config.ts";
 import type { Hub } from "./hub.ts";
 import { MAX_NAME, waitName, waitReady, type LaunchDeps, type LaunchTiming } from "./launch.ts";
 import { SessionConflictError, SessionInputError, SessionNotFoundError, validateName, type Session, type SessionManager } from "./sessions.ts";
@@ -20,6 +20,28 @@ export interface RelayView {
   phase: RelayPhase;
   newSessionId?: string;
   reason?: RelayReason;
+  /** 自動の引き継ぎ（設計 §37）。手動では付かない */
+  auto?: boolean;
+  /** 自動の引き継ぎで、古い会話を閉じた */
+  closedOld?: boolean;
+  /** 自動の引き継ぎで、古い会話が作業中などのため閉じずに残した（設計 §37-16 判断 6） */
+  keptOld?: boolean;
+}
+
+/** start に渡す任意の指定。closeGuard・onSettled は自動の引き継ぎ（AutoRelay）が使う */
+export interface RelayStartOpts {
+  auto?: boolean;
+  /** 古い会話を閉じる直前に呼ぶ。false か throw なら閉じずに残す */
+  closeGuard?: () => Promise<boolean>;
+  /** done か failed になった時に 1 回だけ呼ぶ。記録の保持時間とは無関係 */
+  onSettled?: (phase: "done" | "failed") => void;
+}
+
+/** 返事に relayDir の中の HANDOFF.md のパスが入っているか（手動で引き継いだ会話の、最後の返事の印） */
+export function mentionsHandoff(reply: string, relayDir: string | null): boolean {
+  if (relayDir === null || relayDir === "") return false;
+  const prefix = `${relayDir.replace(/\/+$/, "")}/`;
+  return reply.includes(prefix) && reply.includes("HANDOFF.md");
 }
 
 export interface RelayTiming {
@@ -37,9 +59,11 @@ export interface RelayTiming {
   handoffTimeoutMs: number;
   /** done・failed の記録を残す時間 */
   doneKeepMs: number;
+  /** 自動の引き継ぎが done になってから古い会話を閉じるまでの待ち */
+  autoCloseDelayMs: number;
 }
 
-export const defaultRelayTiming = (config: Pick<Config, "relayHandoffTimeoutMs">): RelayTiming => ({
+export const defaultRelayTiming = (config: Pick<Config, "relayHandoffTimeoutMs" | "autoRelayCloseDelayMs">): RelayTiming => ({
   pollMs: 3000,
   quietMs: 60000,
   readyPollMs: 3000,
@@ -48,6 +72,7 @@ export const defaultRelayTiming = (config: Pick<Config, "relayHandoffTimeoutMs">
   nameTimeoutMs: 15000,
   handoffTimeoutMs: config.relayHandoffTimeoutMs ?? DEFAULT_RELAY_HANDOFF_TIMEOUT_MS,
   doneKeepMs: 600000,
+  autoCloseDelayMs: config.autoRelayCloseDelayMs ?? DEFAULT_AUTO_RELAY_CLOSE_DELAY_MS,
 });
 
 /** 引き継ぎ書の置き場。config にあればそれ。無ければ本番のポート（AGENT_CONSOLE_PORT が未設定か空）のときだけ既定。 */
@@ -115,6 +140,9 @@ export class RelayManager {
   private readonly inflight = new Set<Promise<void>>();
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
   private readonly timing: RelayTiming;
+  /** 引き継ぎの元になった会話の id（受け付けたもの全部。メモリだけ） */
+  private readonly sources = new Set<string>();
+  private readonly hooks = new Map<string, { closeGuard?: () => Promise<boolean>; onSettled?: (phase: "done" | "failed") => void }>();
 
   constructor(private readonly deps: RelayDeps, private readonly now: () => Date = () => new Date(), timing?: RelayTiming) {
     this.timing = timing ?? defaultRelayTiming(deps.config);
@@ -122,6 +150,24 @@ export class RelayManager {
 
   list(): RelayView[] {
     return [...this.views.values()];
+  }
+
+  /** 一度でも引き継ぎ（手動・自動、done・failed とも）を受け付けた会話か */
+  wasRelaySource(sessionId: string): boolean {
+    return this.sources.has(sessionId);
+  }
+
+  /** done・failed を 1 回だけ知らせる */
+  private notify(view: RelayView, phase: "done" | "failed"): void {
+    const hook = this.hooks.get(view.relayId);
+    const cb = hook?.onSettled;
+    if (hook === undefined || cb === undefined) return;
+    delete hook.onSettled;
+    try {
+      cb(phase);
+    } catch (err) {
+      console.error("relay: onSettled failed:", err instanceof Error ? err.message : err);
+    }
   }
 
   /** 動いている引き継ぎがすべて終わるまで待つ（試験用） */
@@ -161,13 +207,14 @@ export class RelayManager {
   private fail(view: RelayView, reason: RelayReason): void {
     this.update(view, { phase: "failed", reason });
     this.finish(view);
+    this.notify(view, "failed");
   }
 
   /**
    * 引き継ぎを受け付ける。条件を満たさなければ 404・409（フォルダは作らない）。
    * 受け付けたら新しい名前を決めてフォルダを作り、進行は裏で続ける。
    */
-  async start(sessionId: string): Promise<{ relayId: string }> {
+  async start(sessionId: string, opts: RelayStartOpts = {}): Promise<{ relayId: string }> {
     const { sessions, hub, config, relayDir } = this.deps;
     const session = sessions.get(sessionId);
     if (!session) throw new SessionNotFoundError("session not found");
@@ -189,10 +236,12 @@ export class RelayManager {
     await mkdir(relayDir, { recursive: true, mode: 0o700 });
     await mkdir(folder, { mode: 0o700 });
     if (this.busy(sessionId)) throw new SessionConflictError("relay in progress");
-    const view: RelayView = { relayId: randomUUID(), oldSessionId: sessionId, oldName, newName, phase: "handoff" };
+    const view: RelayView = { relayId: randomUUID(), oldSessionId: sessionId, oldName, newName, phase: "handoff", ...(opts.auto === true ? { auto: true } : {}) };
     this.views.set(view.relayId, view);
+    this.sources.add(sessionId);
+    this.hooks.set(view.relayId, { ...(opts.closeGuard !== undefined ? { closeGuard: opts.closeGuard } : {}), ...(opts.onSettled !== undefined ? { onSettled: opts.onSettled } : {}) });
     this.publish();
-    const run = this.run(view, session, path.join(folder, "HANDOFF.md")).finally(() => this.inflight.delete(run));
+    const run = this.run(view, session, path.join(folder, "HANDOFF.md")).finally(() => { this.inflight.delete(run); this.hooks.delete(view.relayId); });
     this.inflight.add(run);
     return { relayId: view.relayId };
   }
@@ -270,8 +319,40 @@ export class RelayManager {
     else console.warn("relay: could not send /rename (write in progress); sending the prompt anyway");
     if (!(await waitReady(deps, created.id))) return this.fail(view, "not_ready");
     if (!(await hub.submitText(created.id, startPrompt(view.oldName, file)))) return this.fail(view, "send_failed");
-    // 6 完了。古いセッションは閉じない
+    // 6 完了。手動のときは古いセッションを閉じない
     this.update(view, { phase: "done" });
     this.finish(view);
+    this.notify(view, "done");
+    if (view.auto === true) await this.closeOld(view, old);
+  }
+
+  /** 自動のときだけ。待ったあと、閉じる条件を取り直し、全部そろえば閉じる。外れた・閉じられなかったときは残して keptOld を付ける */
+  private async closeOld(view: RelayView, old: Session): Promise<void> {
+    const { hub, sessions } = this.deps;
+    await sleep(this.timing.autoCloseDelayMs);
+    if (this.gone(old.id)) return;
+    let ok = !hub.hasPendingWork(old.id);
+    const guard = this.hooks.get(view.relayId)?.closeGuard;
+    if (ok && guard !== undefined) {
+      try {
+        ok = await guard();
+      } catch (err) {
+        console.warn("relay: closeGuard failed:", err instanceof Error ? err.message : err);
+        ok = false;
+      }
+    }
+    if (this.gone(old.id)) return;
+    if (!ok || hub.hasPendingWork(old.id)) return this.keep(view);
+    try {
+      await sessions.close(old.id);
+    } catch (err) {
+      console.error("relay: could not close the old session:", err instanceof Error ? err.message : err);
+      return this.keep(view);
+    }
+    if (this.views.has(view.relayId)) this.update(view, { closedOld: true });
+  }
+
+  private keep(view: RelayView): void {
+    if (this.views.has(view.relayId)) this.update(view, { keptOld: true });
   }
 }

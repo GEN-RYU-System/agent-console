@@ -405,6 +405,8 @@ export function ConsolePage() {
   const activeRelays: RelayView[] = (state.relays ?? []).filter((r) => r.phase === "handoff" || r.phase === "launching" || r.phase === "sending");
   const relayBusyIds = new Set<string>(activeRelays.flatMap((r) => (r.newSessionId !== undefined ? [r.oldSessionId, r.newSessionId] : [r.oldSessionId])));
   const failedRelays = (state.relays ?? []).filter((r) => r.phase === "failed" && !dismissedRelays.has(r.relayId));
+  const autoDoneRelays = (state.relays ?? []).filter((r) => r.auto === true && r.closedOld === true && !dismissedRelays.has(r.relayId));
+  const autoKeptRelays = (state.relays ?? []).filter((r) => r.auto === true && r.keptOld === true && !dismissedRelays.has(r.relayId));
   const noticesKey = JSON.stringify(state.restoreNotices);
   const showNotices = state.restoreNotices.length > 0 && dismissedNotices !== noticesKey;
   const terminalNotices = state.terminalNotices ?? [];
@@ -462,6 +464,24 @@ export function ConsolePage() {
           <div key={r.relayId} data-testid="relay-failed">
             <Callout variant="warning" title={t("ac.relay.failedTitle")}>
               {t(`ac.relay.failed.${r.reason ?? "start_failed"}`, { name: r.oldName })}
+              <Button variant="outline" size="sm" onClick={() => setDismissedRelays((prev) => new Set(prev).add(r.relayId))}>
+                {t("ac.relay.dismiss")}
+              </Button>
+            </Callout>
+          </div>
+        ))}
+        {autoDoneRelays.map((r) => (
+          <div key={r.relayId} data-testid="relay-auto-done">
+            <Callout variant="info" title={t("ac.relay.autoDone", { old: r.oldName, new: r.newName })}>
+              <Button variant="outline" size="sm" onClick={() => setDismissedRelays((prev) => new Set(prev).add(r.relayId))}>
+                {t("ac.relay.dismiss")}
+              </Button>
+            </Callout>
+          </div>
+        ))}
+        {autoKeptRelays.map((r) => (
+          <div key={r.relayId} data-testid="relay-auto-kept">
+            <Callout variant="info" title={t("ac.relay.autoKept", { old: r.oldName, new: r.newName })}>
               <Button variant="outline" size="sm" onClick={() => setDismissedRelays((prev) => new Set(prev).add(r.relayId))}>
                 {t("ac.relay.dismiss")}
               </Button>

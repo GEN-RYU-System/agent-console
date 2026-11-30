@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parseConfig } from "../../server/config.ts";
+import { DEFAULT_AUTO_RELAY_AGE_MS, DEFAULT_AUTO_RELAY_CHILD_MIN_AGE_MS, DEFAULT_AUTO_RELAY_CLOSE_DELAY_MS, DEFAULT_AUTO_RELAY_IDLE_MS, DEFAULT_AUTO_RELAY_RETRY_MS, DEFAULT_AUTO_RELAY_SWEEP_MS, parseConfig } from "../../server/config.ts";
 
 const valid = {
   port: 4319,
@@ -348,5 +348,23 @@ describe("parseConfig: caseSandbox (discord-pdca 便2b-3a)", () => {
     expect(role?.resumeCommand).toBeUndefined();
     expect(shipped.reserveRoles).not.toContain("discord-case");
     expect(shipped.routineManagerRoles).not.toContain("discord-case");
+  });
+});
+
+describe("parseConfig: 自動の引き継ぎの 6 つの値（設計 §37）", () => {
+  const KEYS = [
+    ["autoRelayAgeMs", DEFAULT_AUTO_RELAY_AGE_MS, 24 * 60 * 60_000],
+    ["autoRelayIdleMs", DEFAULT_AUTO_RELAY_IDLE_MS, 30 * 60_000],
+    ["autoRelaySweepMs", DEFAULT_AUTO_RELAY_SWEEP_MS, 5 * 60_000],
+    ["autoRelayRetryMs", DEFAULT_AUTO_RELAY_RETRY_MS, 60 * 60_000],
+    ["autoRelayCloseDelayMs", DEFAULT_AUTO_RELAY_CLOSE_DELAY_MS, 60_000],
+    ["autoRelayChildMinAgeMs", DEFAULT_AUTO_RELAY_CHILD_MIN_AGE_MS, 60_000],
+  ] as const;
+  it.each(KEYS)("%s は既定のまま読め、書けば上書きでき、正でない値は parsePositive と同じく throw", (key, def, expected) => {
+    expect(def).toBe(expected);
+    const cfg = parseConfig(valid) as unknown as Record<string, number>;
+    expect(cfg[key]).toBe(def);
+    expect((parseConfig({ ...valid, [key]: 1234 }) as unknown as Record<string, number>)[key]).toBe(1234);
+    for (const bad of [0, -1, "5", Number.NaN]) expect(() => parseConfig({ ...valid, [key]: bad })).toThrow(new RegExp(`${key} must be a positive number`));
   });
 });

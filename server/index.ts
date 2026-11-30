@@ -8,7 +8,8 @@ import { startActivity } from "./activity-start.ts";
 import { caseRoomMacosAccepted, readProductVersion, startCaseProxy, type CaseProxy } from "./case-proxy.ts";
 import { caseProxyDomains } from "./case-sandbox.ts";
 import { fetchClaudeVersion } from "./agents.ts";
-import { loadConfig } from "./config.ts";
+import { AutoRelay } from "./auto-relay.ts";
+import { DEFAULT_AUTO_RELAY_AGE_MS, DEFAULT_AUTO_RELAY_CHILD_MIN_AGE_MS, DEFAULT_AUTO_RELAY_IDLE_MS, DEFAULT_AUTO_RELAY_RETRY_MS, DEFAULT_AUTO_RELAY_SWEEP_MS, loadConfig } from "./config.ts";
 import { DiffCommentStore } from "./diff-comments.ts";
 import { Hub } from "./hub.ts";
 import { createRequestHandler } from "./http.ts";
@@ -30,14 +31,14 @@ import { RoutineService, RoutineStore } from "./routines.ts";
 import { ScheduleGate } from "./schedule-gate.ts";
 import { ReservationService, ReservationStore } from "./reservations.ts";
 import { ScheduleItemService, ScheduleItemStore } from "./schedule-items.ts";
-import { RelayManager, resolveRelayDir } from "./relay.ts";
+import { RelayManager, mentionsHandoff, resolveRelayDir } from "./relay.ts";
 import { setupReserveToken } from "./reserve-token.ts";
 import { DiscordIntake, type CaseLauncher } from "./discord-intake.ts";
 import { osascriptSender } from "./notify.ts";
 import { resolveSecret, securityBinFor } from "./secret.ts";
 import { CaseProbeRunningError, SessionInputError, SessionManager, SessionNotFoundError } from "./sessions.ts";
 import { readCaseStateFile } from "./case-agents.ts";
-import { descendantPids, readProcessTable } from "./process-tree.ts";
+import { descendantPids, readProcessAges, readProcessTable } from "./process-tree.ts";
 import { readSaSource } from "./tokens.ts";
 import { attachWebSockets, SESSION_SWEEP_MS } from "./ws.ts";
 
@@ -102,6 +103,11 @@ async function main(): Promise<void> {
   const reserve = await setupReserveToken({ env: process.env, dataDir: config.dataDir, port: config.port });
   // Discord の受け口は本番のポートのときだけ作る（試験・自己診断が同じ dataDir を2つのサーバーで読まないため）。設定ファイルが無ければ動かない（設計 discord-pdca §4-1）
   // 順番待ちから件の窓を開く道具（activity は下で作る。呼ばれるのは起動のあとなので、そのときには揃っている）
+  // 最後の返答・動いている担当の数（件の窓・定期実行の自動クローズ・自動の引き継ぎで共通。activity は下で作る）
+  // 最後の返答の読み方はここ 1 か所。本文と、記録の時点で 64KiB に切られたか（truncated）を返す
+  const lastReplyDetailOf = (cid: string): { text: string; truncated: boolean } | null => { const last = activity.store.chat(cid).items.filter((c) => c.role === "assistant").at(-1); return last === undefined ? null : { text: last.text, truncated: last.truncated === true }; };
+  const lastReplyOf = (cid: string): string | null => lastReplyDetailOf(cid)?.text ?? null;
+  const runningCountOf = (cid: string): number => activity.store.runningCount(cid);
   const caseLauncher: CaseLauncher = {
     open: async (name, request) => {
       try {
@@ -127,8 +133,8 @@ async function main(): Promise<void> {
       const status = state?.status === "idle" || state?.status === "busy" ? state.status : "unknown";
       return { exists: true, exited: false, status, claudeSessionId };
     },
-    lastReply: (cid) => { const last = activity.store.chat(cid).items.filter((c) => c.role === "assistant").at(-1); return last === undefined ? null : last.text; },
-    runningCount: (cid) => activity.store.runningCount(cid),
+    lastReply: lastReplyOf,
+    runningCount: runningCountOf,
     close: async (id) => {
       try {
         await sessions.close(id);
@@ -155,14 +161,37 @@ async function main(): Promise<void> {
   // closeWhenIdle の定期実行が開いたセッションを、idle が累計 10 分続いたら閉じる（標本は claude agents の定期取得）
   const closer = new RoutineCloser({
     session: (id) => { const s = sessions.get(id); return s === undefined ? undefined : { exited: s.exited, ...(s.claudeSessionId !== undefined ? { claudeSessionId: s.claudeSessionId } : {}) }; },
-    lastReply: (cid) => { const last = activity.store.chat(cid).items.filter((c) => c.role === "assistant").at(-1); return last === undefined ? null : last.text; },
-    runningCount: (cid) => activity.store.runningCount(cid),
+    lastReply: lastReplyOf,
+    runningCount: runningCountOf,
     close: (id) => sessions.close(id),
     record: (routineId, event) => routines.recordClose(routineId, event),
     audit: (entry) => routineAudit.append({ at: new Date().toISOString(), ...entry }).catch((e) => console.error("routine-audit: write failed:", e instanceof Error ? e.message : e)),
   }, CLOSE_IDLE_MS, KEEP_WAITING_MS, gapLimitMsFor(config.agentsPollMs));
   routines.setCloser(closer);
   hub.onAgentsSampled((states, at) => { void activity.store.refresh().then(() => states, () => null).then((st) => closer.sample(st, at)).catch((e) => console.error("routine-closer: sample failed:", e instanceof Error ? e.message : e)); });
+  // 24 時間たって idle の古い会話を自動で引き継ぎ、古い会話を閉じる（設計 §37。値は config.ts の既定値）
+  const autoRelay = new AutoRelay({
+    timings: {
+      ageMs: config.autoRelayAgeMs ?? DEFAULT_AUTO_RELAY_AGE_MS,
+      idleMs: config.autoRelayIdleMs ?? DEFAULT_AUTO_RELAY_IDLE_MS,
+      sweepMs: config.autoRelaySweepMs ?? DEFAULT_AUTO_RELAY_SWEEP_MS,
+      retryMs: config.autoRelayRetryMs ?? DEFAULT_AUTO_RELAY_RETRY_MS,
+      childMinAgeMs: config.autoRelayChildMinAgeMs ?? DEFAULT_AUTO_RELAY_CHILD_MIN_AGE_MS,
+      gapLimitMs: gapLimitMsFor(config.agentsPollMs),
+    },
+    now: () => Date.now(),
+    session: (id) => { const s = sessions.get(id); return s === undefined ? undefined : { exited: s.exited, ...(s.claudeSessionId !== undefined ? { claudeSessionId: s.claudeSessionId } : {}) }; },
+    lastReply: lastReplyDetailOf,
+    wasRelaySource: (id) => relay.wasRelaySource(id),
+    isHandoffReply: (reply) => mentionsHandoff(reply, resolveRelayDir(config, process.env)),
+    hasPendingWork: (id) => hub.hasPendingWork(id),
+    checkInput: (id) => hub.checkInput(id),
+    peekInput: (id) => hub.peekInput(id),
+    readAges: readProcessAges,
+    start: (id, opts) => relay.start(id, opts),
+  });
+  hub.onAgentsSampled((states, at, agents) => autoRelay.sample(states, at, agents));
+  autoRelay.start();
   const uploads = new UploadStore(config.dataDir, config.uploadMaxBytes, config.uploadMaxKeep);
 
   const memory = new MemoryCollector();
@@ -222,6 +251,7 @@ async function main(): Promise<void> {
   const shutdown = (): void => {
     stopMetrics?.();
     hub.stop();
+    autoRelay.stop();
     activity.stop();
     routines.stop();
     reservations.stop();

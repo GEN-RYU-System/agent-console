@@ -63,3 +63,40 @@ export async function readProcessTable(): Promise<PsRow[]> {
   const { stdout } = await execFileAsync("ps", ["-axo", "pid=,ppid=,rss=,%cpu="], { maxBuffer: 8 * 1024 * 1024 });
   return parsePsOutput(stdout);
 }
+
+export interface PsAgeRow {
+  pid: number;
+  ppid: number;
+  /** プロセスが動き始めてからの時間（ms） */
+  ageMs: number;
+  comm: string;
+}
+
+/** ps の etime（`[[dd-]hh:]mm:ss`。秒だけの `05` も読む）を ms に。解釈できなければ null */
+export function parseEtime(text: string): number | null {
+  const m = /^(?:(\d+)-)?(?:(?:(\d+):)?(\d+):)?(\d+)$/.exec(text.trim());
+  if (!m) return null;
+  const sec = Number(m[4]);
+  const min = m[3] === undefined ? 0 : Number(m[3]);
+  const hour = m[2] === undefined ? 0 : Number(m[2]);
+  const day = m[1] === undefined ? 0 : Number(m[1]);
+  return (((day * 24 + hour) * 60 + min) * 60 + sec) * 1000;
+}
+
+/** `ps -axo pid=,ppid=,etime=,comm=` の出力を解析する。解釈できない行は捨てる（comm は空でもよい。defunct 用） */
+export function parsePsAges(text: string): PsAgeRow[] {
+  const rows: PsAgeRow[] = [];
+  for (const line of text.split("\n")) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\S+)(?:\s+(.*?))?\s*$/.exec(line);
+    if (!m) continue;
+    const ageMs = parseEtime(m[3]);
+    if (ageMs === null) continue;
+    rows.push({ pid: Number(m[1]), ppid: Number(m[2]), ageMs, comm: m[4] ?? "" });
+  }
+  return rows;
+}
+
+export async function readProcessAges(): Promise<PsAgeRow[]> {
+  const { stdout } = await execFileAsync("ps", ["-axo", "pid=,ppid=,etime=,comm="], { maxBuffer: 8 * 1024 * 1024 });
+  return parsePsAges(stdout);
+}
