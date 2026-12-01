@@ -383,7 +383,7 @@ export class ActivityStore {
 
   /**
    * 再起動後の復元（file-viewer 設計 §3-3）。readNew と同じ now で、names（今日・昨日）に無く、日付が cutoff（pruneOldFiles と同じ式）以上の
-   * events-YYYYMMDD.jsonl を全部読み、ファイルの記録だけを当てる（一昨日も含む）。cursor は残さない
+   * events-YYYYMMDD.jsonl を全部読み、ファイルと会話（UserPromptSubmit・Stop・StopFailure）の記録を当てる（一昨日も含む。terminal-smooth design §38）。cursor は残さない
    */
   private async loadFileHistory(now: number, names: string[]): Promise<number> {
     const todayStart = Math.floor(now / MS_PER_DAY) * MS_PER_DAY;
@@ -395,7 +395,12 @@ export class ActivityStore {
       if (m === null || names.includes(name)) continue;
       const fileDay = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
       if (!Number.isFinite(fileDay) || fileDay < cutoff) continue;
-      applied += await this.readFile(name, (rec) => rec.event === "PostToolUse" && FILE_TOOLS.includes(text(rec.tool)), false);
+      applied += await this.readFile(name, (rec) =>
+          (rec.event === "PostToolUse" && FILE_TOOLS.includes(text(rec.tool))) ||
+          rec.event === "UserPromptSubmit" ||
+          rec.event === "Stop" ||
+          rec.event === "StopFailure",
+        false);
     }
     return applied;
   }
