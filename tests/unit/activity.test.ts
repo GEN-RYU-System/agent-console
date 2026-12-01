@@ -637,7 +637,11 @@ describe("file-viewer §3-3: セッションが書いたファイル", () => {
         dayName(nowMs - 3 * DAY),
       );
       await store.refresh();
-      expect(store.chat(SID).items.length).toBeGreaterThan(0);
+      expect(store.chat(SID).items.map((i) => ({ role: i.role, text: i.text, error: i.error }))).toEqual([
+        { role: "user", text: "古い入力", error: undefined },
+        { role: "assistant", text: "古い返事", error: undefined },
+        { role: "error", text: "", error: "rate_limit" },
+      ]);
       expect(ends).toHaveLength(0);
       expect(resumes).toHaveLength(0);
     });
