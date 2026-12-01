@@ -783,3 +783,80 @@ KGI（最終の判定。便0では測らない）: PO が同じ操作（打鍵�
 - 受入条件に足す: K17 README・CHANGELOG・コメントの 4 か所が上の文。server/・src/ の差分はコメント行だけ（`git diff 06ea4f9b..HEAD -- server src` の +/- 行がすべて `//` か `*` で始まる）。vitest 全件合格。
 - 2026-11-30 18:13 JST: PR #113 を審査役（opus）の APPROVE（d72b85d7）と CI pass（run 46386656788）のあと、PO の委任に基づき Opus が合流（c68d6e03）。main の CI success（run 46388470359）を確かめてタグ v0.57.0 を push。本番への切替（`ac-update.sh v0.57.0`）は PO が実行する。
 - 切替後に観測すること: 【事実】切替前の ps では、Claude の pid 13 本のうち etime が 24 時間を超えるものが 7 本（13-04・05-18・06-06・03-07 日台）。切替後は追跡を 0 から始めるため、最短で起動 30 分あとの見回りから自動の引き継ぎが起き得る。1 件目の引き継ぎと閉じる動き（または ac.relay.autoKept）をサーバーのログと画面で確かめる。
+- 2026-12-01 切替後の観測: 09:06 に 1 件目（「商品名の読み落とし 毎日点検 11/27」、引き継ぎ書 20261201-090606-d1d1fb1a）。新しい会話の Claude は 09:36 の標本で mem 209MB＋圧縮 190MB。前の会話は 398MB＋338MB だった（/tmp/ac-smooth0b/growth/samples.jsonl）。15:00 までに 2 件目は無い。
+
+## 38. 再起動のあとも 7 日分の会話を読み直す（2026-12-01・PO「1」→「1」）
+
+### 38-1 目的と PO の決定
+- 目的: v0.57.0 の自動の引き継ぎが、2 日より前に最後の返事をした会話を「返事なし」として飛ばす穴を直す。あわせて、チャットのタブが再起動で 2 日より前の会話を失う作りを直す。
+- PO の決定（原文）: 2026-12-01 「1」（直す／直さない／覚える日数を増やす のうち「直す」）。続けて「1」（画面ごと直す／引き継ぎだけ直す／やめる のうち「画面ごと直す」）。実装の承認を兼ねる（Opus がクラウドの Sonnet に渡す）。
+
+### 38-2 現在地（読むだけ・2026-12-01）
+- 【事実】切替のあと、24 時間を超えた会話 8 件のうち、自動で引き継がれたのは 1 件。残り 7 件の理由は次のとおり。
+  - 5 件は、最後の返事に「決めてほしいこと」か「【おすすめ】」がある。設計どおり。
+  - 1 件は、子の命令（見張りの bash）が 17 時間生きている。設計どおり。
+  - 2 件（〆点検、チャットボット2）は、最後の出来事が events-20261125 と events-20261124 にある。サーバーのメモリに返事が無く、replyOk が false になる。これが穴。
+- 【事実】読み込みの作り（origin/main の server/activity.ts）:
+  - readNew（:367-383）は、今日と昨日（UTC）の 2 ファイルだけを読み足す。
+  - 起動して最初の 1 回だけ、loadFileHistory（:388-400）が keepDays（既定 7、:313）以内の古いファイルを読む。ただし当てるのはファイルの記録（:398 の filter `rec.event === "PostToolUse" && FILE_TOOLS.includes(...)`）だけ。会話（UserPromptSubmit・Stop・StopFailure）は当てない。
+  - メモリの会話は dropOldSessions（:449-452）で keepDays を過ぎると消える。ファイルは pruneOldFiles（:643-）で keepDays を過ぎると消える。
+- 【事実】手元のファイルは events-20261124〜20261201 の 8 本で、計 6.5MB（2026-12-01 ls）。loadFileHistory は今も古いファイルを全行読んでいて、filter で捨てているだけ。読む量は変わらない。
+- 【事実】「再起動で 2 日より古い会話は出ない」は、次の 2 か所で、制約として明記されている（意図して求めた動きではない）。
+  - docs/handoff/chat/design.md:32 K2
+  - docs/handoff/file-viewer/design.md:62「ファイルの記録だけを当てる」
+  - 試験は tests/unit/activity.test.ts:385-393（一昨日の会話は出ない）と :616-622（3〜6 日前の会話は当てない）。
+- 【事実】会話を読む側（git grep、origin/main の server/、試験を除く）:
+  - index.ts:108 lastReplyDetailOf（auto-relay:184・routine-closer:164・discord-intake:136 が使う）
+  - chat-routes.ts:53（チャットのタブ）
+  - hub.ts:777・791・842（送ったあとの確かめ。user の項目と lastSeq を見る）
+- 【事実】古い記録を当てても、知らせは出ない。emitTurnEnd（:341）と emitSelfResume（:331）が `ts < this.startedAt` で止める。
+- 【事実】routine-closer が見直すのは、24 時間以内に送った予約だけ（routines.ts:22 RETRACK_MAX_AGE_MS・:80-93）。その返事は今日か昨日のファイルにあるので、今回の変更の影響は受けない。
+- 【未確認】2 件の Stop の記録が、返事の本文つきで events-20261124/25 に残っているか。読む命令が見張りの語の判定で止まったので、確かめていない。合流後の K5 で確かめる。
+
+### 38-3 変更（前→後）
+- server/activity.ts:398 の loadFileHistory の filter を広げる。
+  - 前: `(rec) => rec.event === "PostToolUse" && FILE_TOOLS.includes(text(rec.tool))`
+  - 後: 上に加えて、`rec.event` が "UserPromptSubmit"・"Stop"・"StopFailure" の記録も当てる。
+- 同じ apply を通すので、会話の作り（addChat の重複除き・CHAT_KEEP 200・担当の報告の除外・貼り付けの包みの除外）は今日と昨日の分と同じになる。新しい読み方・新しい保存先は作らない。
+- loadFileHistory の上のコメント（:385-387）を「ファイルと会話の記録を当てる」に直す。
+- 触らないもの:
+  - readNew
+  - keepDays
+  - pruneOldFiles
+  - dropOldSessions
+  - auto-relay.ts
+  - routine-closer.ts
+  - hub.ts
+  - hooks
+  - src/（画面）
+- 説明書の直し:
+  - docs/handoff/chat/design.md:32 K2 の「再起動すると、それより古い会話は出ない」の後ろに、「（terminal-smooth design §38 で keepDays 以内を読み直すよう変更）」を足す。
+  - docs/handoff/file-viewer/design.md:62 にも、同じ注記を足す。
+  - README・CHANGELOG の過去の版の行は直さない。README に今の動きとして同じ説明があれば直す（実装役が git grep「今日と昨日」で探し、見つけた場所を報告する）。
+  - CHANGELOG に 0.57.1 を 1 行足す。
+  - package.json の版を 0.57.1 にする。
+
+### 38-4 代わりの案と選んだ理由
+- 引き継ぎだけ、古いファイルから最後の返事を探す案（PO の選択肢 2）: 記録を読む道が 2 本になり、配線の正本が分かれる。チャットのタブの穴も残る。PO が選ばなかった。
+- Claude の会話記録（~/.claude/projects の jsonl）を読む案: アプリの外の記録に頼ることになり、正本が増える。不採用。
+- keepDays を延ばす案: 穴は「再起動で 2 日より古い会話を当てない」ことにある。日数を延ばしても穴は残る。不採用。
+
+### 38-5 危険と対処
+- 再起動の直後に、hub の送信確かめ（hub.ts:777-842）が古い user の項目を拾う恐れ。
+  - 対処: 復元は最初の refresh の中で 1 回だけ（historyLoaded のフラグ）。サーバーが起動を終えて送れるようになる前に終わる。この順は今と同じで、変えない。
+- メモリの増加: 1 会話あたり 200 件が上限（CHAT_KEEP）。会話が消える期限は今と同じ 7 日。
+- 自動の引き継ぎが、古い会話を新たに引き継ぎ・閉じるようになる。これは PO が求めた動き。replyOk・PO の質問の印・子の命令・閉じる直前の見直しは、今のまま効く。
+
+### 38-6 受入条件
+| 基準 | 検証方法 |
+|---|---|
+| K1 再起動（新しい ActivityStore）のあと、keepDays 以内の 2〜6 日前の UserPromptSubmit・Stop・StopFailure が chat() に ts の順で出る。keepDays より前（9 日前）は出ない | tests/unit/activity.test.ts の :385-393 と :616-622 の期待を、この形に直す |
+| K2 復元した Stop・StopFailure・UserPromptSubmit で onTurnEnd・onSelfResume が呼ばれない | 単体試験を足す（復元のあと、受け取った数が 0） |
+| K3 今日と昨日の会話が二重に入らない。復元は最初の 1 回だけ（2 回目の refresh で古いファイルに足した会話は当たらない） | 単体試験を足す |
+| K4 vitest 全件合格・型検査合格・CI（ubuntu・macos）pass。差分は server/activity.ts（filter とコメント）・tests・docs・CHANGELOG・package.json だけ | CI と `git diff --stat origin/main...HEAD` |
+| K5 本番 v0.57.1 の切替後、〆点検とチャットボット2 のチャットのタブに 11/24〜25 の会話が出る。そのあとの見回り（idle 30 分以上）で、2 件は引き継がれるか、設計どおりの理由で飛ばされる。理由は記録で 1 件ずつ示す | 本番で読むだけ: 引き継ぎ書のフォルダ・server.err.log・画面 |
+
+### 38-7 戻し方と測り方
+- 戻し方: `bash scripts/ac-update.sh v0.57.0`（PO が実行）。データの形は変えないので、戻しても記録は壊れない。
+- 測り方: K5。切替の前に基準値を取る。基準値は「引き継ぎ書の数（今 1）」と「24 時間を超えて残る会話 7 件の理由」で、§38-2 に書いた。
+- 外部事例: 不要。アプリの中の読み込みの範囲を、既にある仕組み（loadFileHistory）の中で広げるだけで、比べる外の事例が無いため。
