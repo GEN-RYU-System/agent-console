@@ -835,6 +835,7 @@ KGI（最終の判定。便0では測らない）: PO が同じ操作（打鍵�
   - README・CHANGELOG の過去の版の行は直さない。README に今の動きとして同じ説明があれば直す（実装役が git grep「今日と昨日」で探し、見つけた場所を報告する）。
   - CHANGELOG に 0.57.1 を 1 行足す。
   - package.json の版を 0.57.1 にする。
+  - extension/manifest.json の version も 0.57.1 にする（2026-12-01 追記: 設計がこの1か所を入れ忘れた。tests/unit/picker-extension.test.ts が「アプリと同じ版」を求め、PR の CI が ubuntu・macos とも `expected '0.57.0' to be '0.57.1'` で落ちた。0.56.1・0.56.2 の設計は manifest を書いていた）。
 
 ### 38-4 代わりの案と選んだ理由
 - 引き継ぎだけ、古いファイルから最後の返事を探す案（PO の選択肢 2）: 記録を読む道が 2 本になり、配線の正本が分かれる。チャットのタブの穴も残る。PO が選ばなかった。
