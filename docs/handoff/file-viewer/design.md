@@ -59,7 +59,7 @@ hook の記録（チャットと同じ源）に「書いたファイルの場所
 - server 側でも 3-1 の path の条件を見て、満たさない記録は捨てる（古い hook・手で書かれた行への備え）。
 - 再起動後の復元（loadFileHistory）:
   - 今の readNew（今日と昨日、server/activity.ts:227-239）はそのまま。
-  - 起動して最初の 1 回、readNew と**同じ now** で（readNew は :228 で毎回 now を取るので、最初の readNew の中で names を作った直後に loadFileHistory(now, names) を 1 回だけ呼ぶ。フラグで 2 回目以降は呼ばない）、activityDir の events-YYYYMMDD.jsonl のうち「readNew の names に無い名前」かつ「日付 ≥ cutoff（pruneOldFiles :436-437 と同じ式）」の全部を読み、ファイルの記録（event が PostToolUse で tool が上の 4 つ）だけを当てる。一昨日も含む。
+  - 起動して最初の 1 回、readNew と**同じ now** で（readNew は :228 で毎回 now を取るので、最初の readNew の中で names を作った直後に loadFileHistory(now, names) を 1 回だけ呼ぶ。フラグで 2 回目以降は呼ばない）、activityDir の events-YYYYMMDD.jsonl のうち「readNew の names に無い名前」かつ「日付 ≥ cutoff（pruneOldFiles :436-437 と同じ式）」の全部を読み、ファイルの記録（event が PostToolUse で tool が上の 4 つ）だけを当てる（terminal-smooth design §38 で、会話の記録 UserPromptSubmit・Stop・StopFailure も当てるよう変更）。一昨日も含む。
   - 実行は this.queue に乗せ、最初の readNew と直列にする（server/activity.ts:221-225 の流儀）。
   - readNew の cursor は名前ごとで、今日・昨日以外の cursor は捨てる（:230）。loadFileHistory は今日・昨日を読まないので二重には当たらない。万一重なっても当て方が冪等なので害は無い。
 - dropOldSessions（:285-288）でセッションごと消えるのは keepDays を過ぎた時で、K6 の範囲と同じ。

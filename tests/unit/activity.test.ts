@@ -382,14 +382,15 @@ describe("K2/K3: チャットの会話の一覧", () => {
     expect(store.chat(SID).items.map((i) => i.text)).toEqual(["先", "後"]);
   });
 
-  it("今日と昨日の記録だけ。再起動（新しい ActivityStore）では一昨日より古い会話は出ない", async () => {
+  it("再起動（新しい ActivityStore）では keepDays 以内の一昨日の会話も出る。keepDays より前（9 日前）は出ない", async () => {
     const DAY = 24 * 60 * MIN;
     write([userRec("今日", T0)]);
     write([userRec("昨日", T0 - DAY)], dayName(T0 - DAY));
     write([userRec("一昨日", T0 - 2 * DAY)], dayName(T0 - 2 * DAY));
+    write([userRec("九日前", T0 - 9 * DAY)], dayName(T0 - 9 * DAY));
     const fresh = new ActivityStore(dataDir, { keepDays: 7, now: () => nowMs });
     await fresh.refresh();
-    expect(fresh.chat(SID).items.map((i) => i.text)).toEqual(["昨日", "今日"]);
+    expect(fresh.chat(SID).items.map((i) => i.text)).toEqual(["一昨日", "昨日", "今日"]);
   });
 });
 
@@ -613,12 +614,45 @@ describe("file-viewer §3-3: セッションが書いたファイル", () => {
       expect(store.files(SID).map((f) => f.path)).toEqual(["/old/2days.md"]);
     });
 
-    it("3〜6 日前は戻る。keepDays より前は戻らない。ファイル以外の記録（会話）は当てない", async () => {
+    it("3〜6 日前のファイルと会話が戻る（ts の順）。keepDays より前は戻らない", async () => {
       for (const d of [3, 4, 5, 6]) write([wrote(`/old/${d}.md`, { ts: nowMs - d * DAY }), rec({ ts: nowMs - d * DAY, event: "UserPromptSubmit", prompt: `古い入力 ${d}` })], dayName(nowMs - d * DAY));
       write([wrote("/old/9.md", { ts: nowMs - 9 * DAY })], dayName(nowMs - 9 * DAY));
       await store.refresh();
       expect(store.files(SID).map((f) => f.path)).toEqual(["/old/3.md", "/old/4.md", "/old/5.md", "/old/6.md"]);
-      expect(store.chat(SID).items).toEqual([]);
+      expect(store.chat(SID).items.map((i) => i.text)).toEqual(["古い入力 6", "古い入力 5", "古い入力 4", "古い入力 3"]);
+    });
+
+    it("K2 復元した UserPromptSubmit・Stop・StopFailure では onTurnEnd・onSelfResume が呼ばれない", async () => {
+      const ends: unknown[] = [];
+      const resumes: unknown[] = [];
+      store.onTurnEnd((e) => ends.push(e));
+      store.onSelfResume((e) => resumes.push(e));
+      write(
+        [
+          userRec("古い入力", nowMs - 3 * DAY),
+          stopRec("古い返事", nowMs - 3 * DAY + 1000),
+          rec({ event: "StopFailure", error: "rate_limit", ts: nowMs - 3 * DAY + 2000 }),
+          userRec("<agent-message from=x>自動</agent-message>", nowMs - 3 * DAY + 3000),
+        ],
+        dayName(nowMs - 3 * DAY),
+      );
+      await store.refresh();
+      expect(store.chat(SID).items.length).toBeGreaterThan(0);
+      expect(ends).toHaveLength(0);
+      expect(resumes).toHaveLength(0);
+    });
+
+    it("K3 今日と昨日の会話は二重に入らない。復元は最初の 1 回だけ", async () => {
+      write([userRec("今日", nowMs - 1000)], dayName(nowMs));
+      write([userRec("昨日", nowMs - DAY)], dayName(nowMs - DAY));
+      write([userRec("三日前", nowMs - 3 * DAY)], dayName(nowMs - 3 * DAY));
+      await store.refresh();
+      expect(store.chat(SID).items.map((i) => i.text)).toEqual(["三日前", "昨日", "今日"]);
+      await store.refresh();
+      expect(store.chat(SID).items.map((i) => i.text)).toEqual(["三日前", "昨日", "今日"]);
+      write([userRec("三日前の遅れ", nowMs - 3 * DAY + 5000)], dayName(nowMs - 3 * DAY));
+      await store.refresh();
+      expect(store.chat(SID).items.map((i) => i.text)).toEqual(["三日前", "昨日", "今日"]);
     });
 
     it("今日と昨日は readNew が読む（二重に当たらない）。復元は最初の 1 回だけ", async () => {
