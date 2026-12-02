@@ -954,3 +954,11 @@ KGI（最終の判定。便0では測らない）: PO が同じ操作（打鍵�
   - 試験の偽物は hasCapacity だけを持つ（relay.test.ts:59）。occupiedCount・maxSessionCount を足す必要があることをカードに書く。
   - 版は main で既に 0.57.1（package.json・manifest とも）。次は 0.57.2。
 - 未解決: 12:01→12:41 の遅れの理由は、この変更の後の記録で確かめる（K6）。止まっている 2 件の扱いは PO に別に聞く。
+
+### 39-9 確かめが部品の弱点で止まった件（2026-12-02）
+- 事実: PR #115（HEAD 57ec4c8）の CI は ubuntu・macos とも `npm audit --audit-level=moderate` で赤。止まった手順より後（typecheck・lint・npm test・build・e2e）は流れていない。
+- 原因: ws の勧告 GHSA-37g9-w4hg-h9qr（high・2026-12-01T18:12:48Z 公開・ws >=8.0.0 <8.23.0、直った版 8.23.0）。origin/main の package.json は `"ws": "8.22.0"`（固定）。PR #115 は依存を変えていない（package-lock.json の差分は版の 2 行のみ）。
+- PO の決定: 2026-12-02「1」（部品の版上げだけを、先に別の小さな直しとして入れる）。
+- 直し: ws を 8.23.1（2026-11-27 公開・直った版の後の最新の修正版）へ。package.json と package-lock.json の ws の行だけ。版番号と CHANGELOG は触らない（PR #115 の 0.57.2 に乗る。0.57.2 の CHANGELOG 行への追記は PR #115 の合流後に Opus が文書で行う）。カード: docs/handoff/terminal-smooth/card-ws-bump.md。
+- 順番: ws の直しを main へ → PR #115 の CI を流し直す（PR の確かめは main と合わせた形で走る）→ 全試験を見てから審査。
+- 戻し方: ws の直しの合流を戻す（revert）。
