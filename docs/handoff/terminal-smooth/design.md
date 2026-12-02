@@ -962,3 +962,12 @@ KGI（最終の判定。便0では測らない）: PO が同じ操作（打鍵�
 - 直し: ws を 8.23.1（2026-11-27 公開・直った版の後の最新の修正版）へ。package.json と package-lock.json の ws の行だけ。版番号と CHANGELOG は触らない（PR #115 の 0.57.2 に乗る。0.57.2 の CHANGELOG 行への追記は PR #115 の合流後に Opus が文書で行う）。カード: docs/handoff/terminal-smooth/card-ws-bump.md。
 - 順番: ws の直しを main へ → PR #115 の CI を流し直す（PR の確かめは main と合わせた形で走る）→ 全試験を見てから審査。
 - 戻し方: ws の直しの合流を戻す（revert）。
+
+### 39-10 合流の記録（2026-12-03）
+- 2026-12-02 23:47 JST: PR #116（ws 8.23.1）を、審査役（opus）の APPROVE（32110eb）と CI pass（ubuntu・macos、run 46902058506）のあと、PO の委任に基づき Opus が合流（3c990c9）。
+- PR #115 は、新しい main と合わせた形で確かめを流し直すため、閉じて開き直した（中身の変更なし）。run 46906763737 は d8387e9（3c990c9 と 57ec4c8 の合わせ）で動き、ubuntu・macos とも pass。結果は ubuntu が npm audit 0 件・Tests 2647 passed | 5 skipped・e2e 80 passed、macos が Tests 2650 passed | 2 skipped・e2e 82 passed（K5 ○）。
+- 2026-12-03 00:09 JST: PR #115 を、審査役（opus）の APPROVE（57ec4c8）のあと、PO の委任に基づき Opus が合流（d138b2f）。タグ v0.57.2 を push。本番への切替（`ac-update.sh v0.57.2`）は PO が実行する。
+- 審査の指摘（合流は止めない・後の課題）:
+  - (a) 試験「K1 busy で断るときも作った空のフォルダを消す」は、mkdir 後の busy の道（relay.ts:257 の rmdir）を通っていない。1 件目が mkdir の前（:240）で断られる。直す前のコードでも通る。
+  - (b) 試験「K2 restore の後は予約を数えず」は、2 件目の start を done の後に呼んでいる。reservedSeats の `newSessionId === undefined` の条件を外しても通る。手順 4〜5 の間に二重に数えないことは、試験では確かめられていない（コードは 39-3(1) どおり）。
+  - (c) 例外の道では、元の `relay: failed: …`（:291 console.error）と新しい `relay: failed at=` の 2 行が出る。K6 は `reason=` の行で数えるので数えに影響しない。
