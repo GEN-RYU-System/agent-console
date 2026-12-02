@@ -861,3 +861,93 @@ KGI（最終の判定。便0では測らない）: PO が同じ操作（打鍵�
 - 戻し方: `bash scripts/ac-update.sh v0.57.0`（PO が実行）。データの形は変えないので、戻しても記録は壊れない。
 - 測り方: K5。切替の前に基準値を取る。基準値は「引き継ぎ書の数（今 1）」と「24 時間を超えて残る会話 7 件の理由」で、§38-2 に書いた。
 - 外部事例: 不要。アプリの中の読み込みの範囲を、既にある仕組み（loadFileHistory）の中で広げるだけで、比べる外の事例が無いため。
+
+## 39. 自動の引き継ぎが空き席より多く始まる不具合と、失敗が記録に残らない穴（設計案・2026-12-02・PO「1」）
+
+### 39-1 目的と PO の決定
+- 目的: 空き席が 1 つしかないのに自動の引き継ぎが 3 件同時に始まり、2 件が途中で止まった。止まった 2 件は二度と試されず、記録にも残らなかった。これを直す。
+- PO の決定（原文の要旨ではなく選択）: 2026-12-02「1」（不具合を直す設計を作る。直す点は、空き席の数だけ始める・失敗を記録に残す・試し直しの理由を記録に残す。設計の審査が済んだら、作る前にもう一度 PO に見せる）。実装の承認はまだ無い。
+
+### 39-2 現在地（読むだけ・2026-12-02・origin/main e0e9de1・本番 v0.57.1）
+- 【事実】12:41〜12:43 に引き継ぎ書が 3 つできた（スケジュール 12:43・〆 12:42・チャットボット作成2 12:42）。新しい会話ができたのは〆だけ。残り 2 件は古い会話のまま開いている。開いている会話は 15、上限は 16（config の DEFAULT_MAX_SESSIONS）。控え: /tmp/CC報告ファイル/relay-1241-evidence.md。
+- 【事実】受付の席の確かめは 1 回だけ。server/relay.ts:226 `if (!sessions.hasCapacity())`。hasCapacity は server/sessions.ts:692-694 で `occupiedCount() < maxSessions`、occupiedCount は :697-699 で `sessions.size + pending`。受け付けた引き継ぎは、新しい会話を開くまで（手順 1・2 の数分間）席を数えない。
+- 【事実】見回りは 1 回の中で候補を順に start する（server/auto-relay.ts:155-171）。start は受け付けたら裏で進め、すぐ戻る（relay.ts:242-245）。だから空き 1 でも 3 件とも受付を通る。
+- 【事実】手順 3 で席が無いと `this.fail(view, "full")`（relay.ts:303）。restore が "too many sessions" を投げても "full"（:310）。
+- 【事実】fail（relay.ts:207-211）は画面の表示を変えて知らせを呼ぶだけで、記録（console）に 1 行も書かない。console に書くのは run の例外（:272）だけ。
+- 【事実】受け付けた時点で `this.sources.add(sessionId)`（relay.ts:241）。見回りは wasRelaySource の会話を飛ばす（auto-relay.ts:157）。受付の後の失敗は二度と試さない（auto-relay.ts:17 のコメントのとおり、設計 §37 の意図）。
+- 【事実】さらに、止まった 2 件の最後の返事は HANDOFF.md のパスを含む。replyOk は isHandoffReply で false を返す（auto-relay.ts:110）。サーバーを再起動して sources が消えても、この 2 件は自動では試されない。
+- 【事実】見回りが会話を飛ばした理由は記録に出ない（auto-relay.ts:157-167 は continue だけ）。受付で断られたときだけ 1 行書く（:176）。記録の行に時刻が無い。
+- 【未確認】12:01 ごろに試せたはずの会話が 12:41 まで始まらなかった理由。記録に理由も時刻も無いため、今は確かめられない。この設計の 39-3 (3) で、次からは確かめられるようにする。
+- 【事実・範囲外】画面の外の知らせ（osascript）は 11 月から失敗し続けている（記録に 28 行）。「unread: dropped unbound turn-end record(s)」が 543 行、「git diff failed」が 3 行ある。この設計では直さない。別に調べる。
+
+### 39-3 変更（前→後）
+(1) 空き席の数だけ受け付ける（server/relay.ts）
+- 前: relay.ts:226 `if (!sessions.hasCapacity()) throw new SessionConflictError("too many sessions");`
+- 後: 「受け付けたが、まだ新しい会話を開いていない引き継ぎ」の数を席の予約として数える。
+  - 数え方: `this.views` のうち phase が ACTIVE（relay.ts:125）で、newSessionId がまだ無いものの数（新しい関数 `reservedSeats()`）。
+  - 受付の条件: `sessions.occupiedCount() + this.reservedSeats() < sessions.maxSessionCount()`。満たさなければ今と同じ "too many sessions" で断る。
+  - 手順 3（relay.ts:303）の確かめは、自分の予約を 1 つ除いて同じ式で見る（`occupiedCount() + (reservedSeats() - 1) < max`）。restore の中の確かめ（sessions.ts:716）はそのまま残す。
+  - restore の直後に newSessionId を入れる（:312 は今のまま）。restore と update は同期で続くので、予約と開いた会話を二重に数えない。
+- 手動の引き継ぎも同じ start を通るので、同じ数え方になる。
+- 結果: 空き 1 のとき、見回りの 2 件目以降は受付で断られる。断られた会話は sources に入らず、60 分後（retryMs）に試し直される（auto-relay.ts:172-176、今の動き）。
+
+(2) 引き継ぎの失敗を必ず記録に 1 行書く（server/relay.ts）
+- 前: fail（:207-211）は記録に書かない。
+- 後: fail の頭で `console.warn` を 1 行書く。形: `relay: failed at=<ISO 時刻> reason=<理由> phase=<失敗した時の段階> old=<古い会話 id の先頭 8 字> auto=<true|false>`。
+  - 本文・名前・パスは書かない（会話の名前に個人の語が入りうるため）。
+  - 失敗した時の段階は、update で "failed" にする前の view.phase を控えて書く。
+
+(3) 見回りが飛ばした理由を、変わったときだけ記録に書く（server/auto-relay.ts）
+- 前: 飛ばす理由は書かない。
+- 後: 1 会話ごとに「最後に書いた理由」を覚える（`lastSkip: Map<string, string>`）。理由が前と違うときだけ 1 行書く。
+  - 形: `auto-relay: skip at=<ISO 時刻> id=<先頭 8 字> why=<理由>`
+  - 理由の語（固定の英小文字。本文は書かない）: `source`（引き継ぎ元）・`inflight`・`relayed`・`young`（24 時間未満）・`busy`（idle 30 分未満）・`retry_wait`（断られて 60 分以内）・`no_reply`・`cut_reply`（64KiB で切れた）・`handoff_reply`・`not_close`・`po_question`・`pending`・`ps_unread`・`children`
+  - 受付に進むときは `why=start` を書き、受付で断られた行（:176）にも `at=` を足す。
+  - 会話が一覧から消えたら lastSkip からも消す。
+- 量の見積もり: 理由が変わるのは会話 1 件あたり 1 日に数回（busy↔not_close 等）。今の開いている会話 15 件で、1 日に数十行。毎 5 分×15 件をそのまま書く（1 日 4,320 行）案は取らない。
+- replyOk（:106-113）は理由を返す形に分ける（`replyWhy(): string | null`、null が合格）。判定の中身は変えない。
+
+(4) 版と説明書
+- package.json・extension/manifest.json を 0.57.2 にする（§38-3 の教訓）。CHANGELOG に 0.57.2 を 1 行。
+- auto-relay.ts:17 のコメントに「席の予約で、受付の後に席が無くて止まることは、ほかの手段で席が埋まったときだけ」と足す。
+
+- 触らないもの: 引き継ぎの手順 1・2・4・5・6、closeGuard、closeOld、retryMs・ageMs・idleMs の値、sessions.ts、hub.ts、画面（src/）、RelayReason の種類、上限 16。
+
+### 39-4 代わりの案と選んだ理由
+- 手順 3 で席が無いとき、席が空くまで待つ案: 待つ間に PO が古い会話に打ち込むと、古い引き継ぎ書で新しい会話を開いてしまう。待つ間の見直しが要り、作りが大きくなる。(1) の予約で、受付の後に席が足りなくなるのは「引き継ぎ中に PO などが別の会話を開いた」ときだけになる。不採用。
+- 受付の後の "full" で sources から外し、試し直す案: 古い会話の最後の返事が引き継ぎ書のパスになっているため、replyOk が通らず試し直されない（39-2）。引き継ぎ書を使い回す作りが別に要る。不採用。
+- 1 回の見回りで 1 件しか始めない案: 空きが多いときも 1 件ずつになり、5 分ごとにしか進まない。空き席の数で決める方が PO の言葉（空き席の数だけ始める）に合う。不採用。
+
+### 39-5 危険と対処
+- 予約を数え間違えて、席があるのに断り続ける恐れ。
+  - 対処: 予約は views の phase と newSessionId だけから数える（別の数を持たない）。failed・done は ACTIVE でないので数えない。K2 で、手順 1・2 で失敗したとき予約が消えることを試す。
+- 記録の行が増える。
+  - 対処: (3) は理由が変わったときだけ。K4 で 2 回続けて同じ理由なら 1 行だけを試す。
+- 記録に個人の語が入る恐れ。
+  - 対処: 時刻・id の先頭 8 字・固定の語だけを書く。K3・K4 で本文・名前が入らないことを試す。
+- 今止まっている 2 件（スケジュール・チャットボット作成2）は、この変更では動かない（39-2 の最後の返事の印）。PO が閉じるか、手動で引き継ぐかは別に聞く。
+
+### 39-6 受入条件
+| 基準 | 検証方法 |
+|---|---|
+| K1 上限 16・開いている 15 のとき、1 回の見回りで候補 3 件があれば、受け付けるのは 1 件だけ。残り 2 件は "too many sessions" で断られ、sources に入らない（wasRelaySource が false） | tests/unit/relay.test.ts と auto-relay.test.ts に足す。偽物の sessions に occupiedCount・maxSessionCount を足す |
+| K2 受け付けた引き継ぎが手順 1・2 で失敗（send_failed・handoff_timeout・gone）したら、予約が消え、次の受付が通る。手順 3 で restore した後は予約を数えず、開いた会話として 1 つだけ数える | 単体試験を足す |
+| K3 fail のたびに `relay: failed at=` の行が 1 行出る。理由・段階・id 8 字・auto が入り、会話の名前と引き継ぎ書のパスは入らない | 単体試験（console.warn を見張る）。今の "full" の試験（relay.test.ts:153-157・258-269）にも期待を足す |
+| K4 見回りの飛ばす理由が前と同じなら書かない。変わったら 1 行書く。会話が消えたら覚えを消す。行に本文・名前が入らない | auto-relay.test.ts に足す |
+| K5 vitest 全件・型検査・CI（ubuntu・macos）pass。差分は server/relay.ts・server/auto-relay.ts・tests・docs・CHANGELOG・package.json・extension/manifest.json だけ | CI と `git diff --stat origin/main...HEAD` |
+| K6 本番 v0.57.2 の切替後 14 日、記録の `relay: failed` のうち `reason=full` は 0 件。`auto-relay: skip` の行で、試し直しまでの理由を時刻つきで 1 件ずつ説明できる | 本番で読むだけ: server.err.log を数える |
+
+### 39-7 戻し方と測り方
+- 戻し方: `bash scripts/ac-update.sh v0.57.1`（PO が実行）。データの形は変えない。
+- 基準値（切替の前）: 12/2 の 1 回で、受け付け 3 件・新しい会話 1 件・"full" で止まった 2 件（推定ではなく、引き継ぎ書 3 つと新しい会話 1 つの観測から。理由の札そのものは記録に無く未確認）。記録の `relay: failed` は 0 行（書く作りが無い）。
+- 測り方: K6。切替の後、14 日目に server.err.log の `relay: failed` と `auto-relay: skip` を数える。
+- 外部事例: 不要。アプリの中の席の数え方と記録の書き方の直しで、比べる外の事例が無いため。
+
+### 39-8 自己審査（同一 AI・独立した審査ではない）
+- 判定: APPROVE（設計合格。実装の承認ではない）。
+- 確かめたこと:
+  - 行番号は origin/main e0e9de1 の server/relay.ts・auto-relay.ts・sessions.ts で読んだ。
+  - 予約の数え方が、受付から restore までの間だけ効くことを、start（:216-246）と runSteps（:277-312）の順で確かめた。
+  - 試験の偽物は hasCapacity だけを持つ（relay.test.ts:59）。occupiedCount・maxSessionCount を足す必要があることをカードに書く。
+  - 版は main で既に 0.57.1（package.json・manifest とも）。次は 0.57.2。
+- 未解決: 12:01→12:41 の遅れの理由は、この変更の後の記録で確かめる（K6）。止まっている 2 件の扱いは PO に別に聞く。
