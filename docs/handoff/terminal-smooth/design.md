@@ -886,6 +886,7 @@ KGI（最終の判定。便0では測らない）: PO が同じ操作（打鍵�
 - 後: 「受け付けたが、まだ新しい会話を開いていない引き継ぎ」の数を席の予約として数える。
   - 数え方: `this.views` のうち phase が ACTIVE（relay.ts:125）で、newSessionId がまだ無いものの数（新しい関数 `reservedSeats()`）。
   - 受付の条件: `sessions.occupiedCount() + this.reservedSeats() < sessions.maxSessionCount()`。満たさなければ今と同じ "too many sessions" で断る。
+  - この確かめを 2 か所で行う。:226 と、最後の await（mkdir、:238-239）の後で views.set（:241）の直前。手動と自動の受付が await の間に重なっても、2 件目を止めるため。2 か所目で断るときは、作ったばかりの空のフォルダを rmdir で消してから断る（:240 の busy で断るときも同じにする）。
   - 手順 3（relay.ts:303）の確かめは、自分の予約を 1 つ除いて同じ式で見る（`occupiedCount() + (reservedSeats() - 1) < max`）。restore の中の確かめ（sessions.ts:716）はそのまま残す。
   - restore の直後に newSessionId を入れる（:312 は今のまま）。restore と update は同期で続くので、予約と開いた会話を二重に数えない。
 - 手動の引き継ぎも同じ start を通るので、同じ数え方になる。
@@ -930,7 +931,7 @@ KGI（最終の判定。便0では測らない）: PO が同じ操作（打鍵�
 ### 39-6 受入条件
 | 基準 | 検証方法 |
 |---|---|
-| K1 上限 16・開いている 15 のとき、1 回の見回りで候補 3 件があれば、受け付けるのは 1 件だけ。残り 2 件は "too many sessions" で断られ、sources に入らない（wasRelaySource が false） | tests/unit/relay.test.ts と auto-relay.test.ts に足す。偽物の sessions に occupiedCount・maxSessionCount を足す |
+| K1 上限 16・開いている 15 のとき、1 回の見回りで候補 3 件があれば、受け付けるのは 1 件だけ。残り 2 件は "too many sessions" で断られ、sources に入らない（wasRelaySource が false）。start を 2 つ同時に呼んでも（checkInput の待ちの間に重ねる）通るのは 1 件で、断った方の空のフォルダは残らない | tests/unit/relay.test.ts と auto-relay.test.ts に足す。偽物の sessions に occupiedCount・maxSessionCount を足す |
 | K2 受け付けた引き継ぎが手順 1・2 で失敗（send_failed・handoff_timeout・gone）したら、予約が消え、次の受付が通る。手順 3 で restore した後は予約を数えず、開いた会話として 1 つだけ数える | 単体試験を足す |
 | K3 fail のたびに `relay: failed at=` の行が 1 行出る。理由・段階・id 8 字・auto が入り、会話の名前と引き継ぎ書のパスは入らない | 単体試験（console.warn を見張る）。今の "full" の試験（relay.test.ts:153-157・258-269）にも期待を足す |
 | K4 見回りの飛ばす理由が前と同じなら書かない。変わったら 1 行書く。会話が消えたら覚えを消す。行に本文・名前が入らない | auto-relay.test.ts に足す |
@@ -948,6 +949,7 @@ KGI（最終の判定。便0では測らない）: PO が同じ操作（打鍵�
 - 確かめたこと:
   - 行番号は origin/main e0e9de1 の server/relay.ts・auto-relay.ts・sessions.ts で読んだ。
   - 予約の数え方が、受付から restore までの間だけ効くことを、start（:216-246）と runSteps（:277-312）の順で確かめた。
+  - 自己審査で 1 件直した: 初版は :226 の 1 か所だけで数えていた。start の中に await が 3 つ（checkInput・mkdir 2 回）あり、手動と自動の受付が重なると 2 件とも通る。views.set の直前でも数えるよう 39-3 (1) に足した。K1 にも重なりの試験を足す。
   - 試験の偽物は hasCapacity だけを持つ（relay.test.ts:59）。occupiedCount・maxSessionCount を足す必要があることをカードに書く。
   - 版は main で既に 0.57.1（package.json・manifest とも）。次は 0.57.2。
 - 未解決: 12:01→12:41 の遅れの理由は、この変更の後の記録で確かめる（K6）。止まっている 2 件の扱いは PO に別に聞く。
