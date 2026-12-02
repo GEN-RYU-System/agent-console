@@ -971,3 +971,6 @@ KGI（最終の判定。便0では測らない）: PO が同じ操作（打鍵�
   - (a) 試験「K1 busy で断るときも作った空のフォルダを消す」は、mkdir 後の busy の道（relay.ts:257 の rmdir）を通っていない。1 件目が mkdir の前（:240）で断られる。直す前のコードでも通る。
   - (b) 試験「K2 restore の後は予約を数えず」は、2 件目の start を done の後に呼んでいる。reservedSeats の `newSessionId === undefined` の条件を外しても通る。手順 4〜5 の間に二重に数えないことは、試験では確かめられていない（コードは 39-3(1) どおり）。
   - (c) 例外の道では、元の `relay: failed: …`（:291 console.error）と新しい `relay: failed at=` の 2 行が出る。K6 は `reason=` の行で数えるので数えに影響しない。
+- 2026-12-03 02:07 JST: PO が `ac-update.sh v0.57.2` を実行。自己診断 OK（別ポート 4320 で version 0.57.2・commit d138b2f）。02:07:36 に本番 4319 の /healthz が `{"ok":true,"version":"0.57.2","commit":"d138b2fb…"}` を返すことを Opus が確かめた。切替直後の server.err.log に `relay: failed at=`・`auto-relay: skip at=` は 0 行（見回りが候補を見つけたときだけ出る）。
+- main の CI（run 46911126958）: ubuntu success。macos は GitHub の Mac 機の割り当てが無く取り消し（"The job was not acquired by Runner of type hosted"）→ Mac の分だけ流し直して success（2026-12-03 00:40 JST）。
+- K6 の数え: 2026-12-17 ごろ、server.err.log の `relay: failed at=`（うち `reason=full`）と `auto-relay: skip at=` を数える。
