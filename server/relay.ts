@@ -1,4 +1,4 @@
-import { mkdir, stat } from "node:fs/promises";
+import { mkdir, rmdir, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -204,7 +204,16 @@ export class RelayManager {
     this.timers.add(timer);
   }
 
+  /** 受け付けたが、まだ新しい会話を開いていない引き継ぎの数（席の予約）。views だけから数える */
+  private reservedSeats(): number {
+    let n = 0;
+    for (const v of this.views.values()) if (ACTIVE.includes(v.phase) && v.newSessionId === undefined) n += 1;
+    return n;
+  }
+
   private fail(view: RelayView, reason: RelayReason): void {
+    const prevPhase = view.phase;
+    console.warn(`relay: failed at=${this.now().toISOString()} reason=${reason} phase=${prevPhase} old=${view.oldSessionId.slice(0, 8)} auto=${view.auto === true}`);
     this.update(view, { phase: "failed", reason });
     this.finish(view);
     this.notify(view, "failed");
@@ -223,7 +232,7 @@ export class RelayManager {
     if (session.roleId === ACCOUNT_LOGIN_ROLE_ID || !config.roles.some((r) => r.id === session.roleId)) throw new SessionConflictError("role cannot relay");
     if (hub.hasPendingWork(sessionId)) throw new SessionConflictError("pending work");
     if (this.busy(sessionId)) throw new SessionConflictError("relay in progress");
-    if (!sessions.hasCapacity()) throw new SessionConflictError("too many sessions");
+    if (sessions.occupiedCount() + this.reservedSeats() >= sessions.maxSessionCount()) throw new SessionConflictError("too many sessions");
     const verdict = await hub.checkInput(sessionId);
     if (session.exited) throw new SessionConflictError("session is stopped");
     if (!verdict.ok || !verdict.hasClaude) throw new SessionConflictError("not idle");
@@ -235,7 +244,17 @@ export class RelayManager {
     const folder = path.join(relayDir, `${jstStamp(this.now())}-${session.id.slice(0, 8)}`);
     await mkdir(relayDir, { recursive: true, mode: 0o700 });
     await mkdir(folder, { mode: 0o700 });
-    if (this.busy(sessionId)) throw new SessionConflictError("relay in progress");
+    // await の間に別の受付が通った場合に備え、席と busy を見直す。断るときは作った空のフォルダを消す
+    const refuse = async (message: string): Promise<never> => {
+      try {
+        await rmdir(folder);
+      } catch (err) {
+        console.warn(`relay: could not remove empty folder code=${(err as NodeJS.ErrnoException).code ?? "unknown"}`);
+      }
+      throw new SessionConflictError(message);
+    };
+    if (sessions.occupiedCount() + this.reservedSeats() >= sessions.maxSessionCount()) return refuse("too many sessions");
+    if (this.busy(sessionId)) return refuse("relay in progress");
     const view: RelayView = { relayId: randomUUID(), oldSessionId: sessionId, oldName, newName, phase: "handoff", ...(opts.auto === true ? { auto: true } : {}) };
     this.views.set(view.relayId, view);
     this.sources.add(sessionId);
@@ -300,7 +319,7 @@ export class RelayManager {
     }
     // 3 新しいセッションを開く
     this.update(view, { phase: "launching" });
-    if (!sessions.hasCapacity()) return this.fail(view, "full");
+    if (sessions.occupiedCount() + (this.reservedSeats() - 1) >= sessions.maxSessionCount()) return this.fail(view, "full");
     const role = config.roles.find((r) => r.id === old.roleId);
     if (!role) return this.fail(view, "start_failed");
     let created: Session;

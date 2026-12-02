@@ -460,3 +460,51 @@ describe("K14 見回りの間隔に結果の読みが縛られない", () => {
     expect(t.start).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("K4 飛ばした理由の記録（設計 §39-3）", () => {
+  const skipLines = (spy: { mock: { calls: unknown[][] } }): string[] => spy.mock.calls.map((c) => String(c[0])).filter((l) => l.startsWith("auto-relay: skip at="));
+  const watch = () => vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+  it("同じ理由が続けば書かない。変われば 2 行目を書く。本文は入らない", async () => {
+    const spy = watch();
+    const t = make({ reply: "ひみつの本文です。どちらにしますか【おすすめ】A です" });
+    t.idleFor(10 * M, 25 * H); // idle 10 分 → busy
+    await t.ar.sweep();
+    t.ramp(T0 + 12 * M);
+    await t.ar.sweep();
+    expect(skipLines(spy)).toEqual([`auto-relay: skip at=${new Date(T0 + 10 * M).toISOString()} id=${ID} why=busy`]);
+    t.ramp(T0 + 31 * M); // idle 30 分以上・返事は PO への質問
+    await t.ar.sweep();
+    await t.ar.sweep();
+    const lines = skipLines(spy);
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toBe(`auto-relay: skip at=${new Date(T0 + 31 * M).toISOString()} id=${ID} why=po_question`);
+    expect(lines.join("\n")).not.toContain("ひみつ");
+  });
+
+  it("返事が無ければ no_reply、受付に進むときは why=start、断られた行に at= が付く", async () => {
+    const spy = watch();
+    const t = make({ reply: null, startThrows: true });
+    t.idleFor(30 * M, 25 * H);
+    await t.ar.sweep();
+    t.setReply("完了しました。決めることはありません。");
+    t.setClock(T0 + 30 * M);
+    await t.ar.sweep();
+    const all = spy.mock.calls.map((c) => String(c[0]));
+    expect(all).toContain(`auto-relay: skip at=${new Date(T0 + 30 * M).toISOString()} id=${ID} why=no_reply`);
+    expect(all).toContain(`auto-relay: skip at=${new Date(T0 + 30 * M).toISOString()} id=${ID} why=start`);
+    expect(all).toContain(`auto-relay: start refused at=${new Date(T0 + 30 * M).toISOString()} id=${ID}: not idle`);
+  });
+
+  it("会話が消えたら覚えを消し、再び現れて同じ理由でも書く", async () => {
+    const spy = watch();
+    const t = make({ reply: "ひみつの本文です。どちらにしますか【おすすめ】A です" });
+    t.idleFor(10 * M, 25 * H);
+    await t.ar.sweep();
+    expect(skipLines(spy)).toHaveLength(1);
+    t.ar.sample(new Map(), T0 + 11 * M, new Map()); // 一覧から消えた
+    t.idleFor(10 * M, 25 * H);
+    await t.ar.sweep();
+    expect(skipLines(spy)).toHaveLength(2);
+  });
+});
