@@ -34,7 +34,7 @@
     "react-i18next": "17.0.16",
     "react-markdown": "10.1.0",
     "remark-gfm": "4.0.1",
-    "ws": "8.22.0"
+    "ws": "8.23.1"
   },
   "devDependencies": {
     "@playwright/test": "1.64.0",
