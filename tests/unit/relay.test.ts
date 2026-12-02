@@ -43,6 +43,7 @@ describe("resolveRelayDir", () => {
 
 type Verdict = { ok: boolean; hasClaude: boolean; reason?: string };
 const TIMING: RelayTiming = { pollMs: 5, quietMs: 60, readyPollMs: 5, readyTimeoutMs: 100, namePollMs: 5, nameTimeoutMs: 20, handoffTimeoutMs: 400, doneKeepMs: 40, autoCloseDelayMs: 30 };
+const MAX_SEATS = 16;
 const OLD_ID = "abcdef12-0000-4000-8000-000000000001";
 const NOW = () => new Date("2026-10-14T00:00:00.000Z"); // 09:00:00 JST
 
@@ -56,7 +57,8 @@ const setup = async (opts: { noRelayDir?: boolean; capacity?: boolean | (() => b
   const sessions = {
     get: vi.fn((id: string) => all.find((s) => s.id === id)),
     close: vi.fn(async (id: string) => { if (opts.closeThrows) throw new Error("close failed"); const s = all.find((x) => x.id === id); if (s) s.exited = true; }),
-    hasCapacity: vi.fn(() => (typeof opts.capacity === "function" ? opts.capacity() : opts.capacity ?? true)),
+    occupiedCount: vi.fn(() => (typeof opts.capacity === "function" ? (opts.capacity() ? 0 : MAX_SEATS) : opts.capacity === false ? MAX_SEATS : 0) + state.occupied),
+    maxSessionCount: vi.fn(() => MAX_SEATS),
     restore: vi.fn((input: { role: { id: string }; name: string; cwd: string; branch: string | null; manualInitialName?: boolean }) => {
       if (opts.restoreThrows) throw opts.restoreThrows;
       const s: FakeSession = { id: `new-${all.length}`, name: input.name, roleId: "echo", cwd: input.cwd, branch: input.branch, exited: false };
@@ -65,7 +67,7 @@ const setup = async (opts: { noRelayDir?: boolean; capacity?: boolean | (() => b
     }),
   };
   const calls: string[] = [];
-  const state = { oldVerdict: { ok: true, hasClaude: true } as Verdict, newVerdict: { ok: true, hasClaude: true } as Verdict, peekOk: true, submitOld: true, submitNew: true, sendName: true, names: new Map<string, string>(), relays: [] as RelayView[][] };
+  const state = { occupied: 0, oldVerdict: { ok: true, hasClaude: true } as Verdict, newVerdict: { ok: true, hasClaude: true } as Verdict, peekOk: true, submitOld: true, submitNew: true, sendName: true, names: new Map<string, string>(), relays: [] as RelayView[][] };
   const hub = {
     checkInput: vi.fn(async (id: string) => (id === OLD_ID ? state.oldVerdict : state.newVerdict)),
     peekInput: vi.fn(async () => ({ ok: state.peekOk, hasClaude: state.peekOk })),
@@ -147,11 +149,10 @@ describe("K9 RelayManager の流れ", () => {
   });
 
   it("done・failed の記録は doneKeepMs 後に消える", async () => {
-    const t = track(await setup({ capacity: false }));
+    const t = track(await setup());
     // start の時点では空きが必要なので、受け付け後に塞ぐ
-    let calls = 0;
-    t.sessions.hasCapacity.mockImplementation(() => ++calls <= 1);
     await t.manager.start(OLD_ID);
+    t.state.occupied = MAX_SEATS;
     await writeFile(path.join(await folderOf(t.relayDir), "HANDOFF.md"), "x");
     await t.manager.settled();
     expect(t.manager.list()[0]).toMatchObject({ phase: "failed", reason: "full" });
@@ -255,11 +256,14 @@ describe("K10 失敗", () => {
     expect(t.manager.list()[0]).toMatchObject({ phase: "failed", reason: "gone" });
   });
 
-  it("full: hasCapacity が false", async () => {
+  it("full: 手順 3 で席が埋まっている", async () => {
     const t = track(await setup());
-    let n = 0;
-    t.sessions.hasCapacity.mockImplementation(() => ++n <= 1);
-    expect(await runToEnd(t)).toMatchObject({ phase: "failed", reason: "full" });
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    await t.manager.start(OLD_ID);
+    t.state.occupied = MAX_SEATS; // 受け付けた後に別の手段で埋まった
+    await writeFile(path.join(await folderOf(t.relayDir), "HANDOFF.md"), "x");
+    await t.manager.settled();
+    expect(t.manager.list()[0]).toMatchObject({ phase: "failed", reason: "full" });
     expect(t.sessions.restore).not.toHaveBeenCalled();
   });
 
@@ -461,5 +465,125 @@ describe("mentionsHandoff", () => {
     expect(mentionsHandoff("/other/x/HANDOFF.md", "/r/relay")).toBe(false);
     expect(mentionsHandoff("/r/relay/x/notes.md", "/r/relay")).toBe(false);
     expect(mentionsHandoff("/r/relay/x/HANDOFF.md", null)).toBe(false);
+  });
+});
+
+describe("K1〜K3 席の予約と失敗の記録（設計 §39）", () => {
+  const warns = () => vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  const failedLines = (spy: ReturnType<typeof warns>) => spy.mock.calls.map((c) => String(c[0])).filter((l) => l.startsWith("relay: failed at="));
+  const second = async (t: Awaited<ReturnType<typeof setup>>, id: string) => {
+    t.all.push({ id, name: `別 ${id}`, roleId: "echo", cwd: "/w", branch: null, exited: false });
+  };
+  const ID2 = "bcdef123-0000-4000-8000-000000000002";
+  const ID3 = "cdef1234-0000-4000-8000-000000000003";
+
+  it("K1 上限 16・開いている 15: 3 件を順に start → 1 件目だけ受け付け、残りは too many sessions で wasRelaySource が false", async () => {
+    const t = track(await setup());
+    t.state.occupied = 15;
+    await second(t, ID2);
+    await second(t, ID3);
+    await t.manager.start(OLD_ID);
+    for (const id of [ID2, ID3]) {
+      await expect(t.manager.start(id)).rejects.toThrow("too many sessions");
+      expect(t.manager.wasRelaySource(id)).toBe(false);
+    }
+    expect(t.manager.wasRelaySource(OLD_ID)).toBe(true);
+    expect(await readdir(t.relayDir)).toHaveLength(1);
+  });
+
+  it("K1 checkInput の待ちの間に重ねた 2 件の start は 1 件だけ通り、断った方の空のフォルダは残らない", async () => {
+    const t = track(await setup());
+    t.state.occupied = 15;
+    await second(t, ID2);
+    const release: Array<() => void> = [];
+    t.hub.checkInput.mockImplementation(() => new Promise<Verdict>((resolve) => { release.push(() => resolve({ ok: true, hasClaude: true })); }));
+    const a = t.manager.start(OLD_ID).then(() => "ok", (e: Error) => e.message);
+    const b = t.manager.start(ID2).then(() => "ok", (e: Error) => e.message);
+    await new Promise((r) => setTimeout(r, 10));
+    release.forEach((f) => f());
+    const results = await Promise.all([a, b]);
+    expect(results.filter((r) => r === "ok")).toHaveLength(1);
+    expect(results.filter((r) => r === "too many sessions")).toHaveLength(1);
+    expect(await readdir(t.relayDir)).toHaveLength(1);
+  });
+
+  it("K1 busy で断るときも作った空のフォルダを消す", async () => {
+    const t = track(await setup());
+    let n = 0;
+    t.hub.checkInput.mockImplementation(async () => { if (++n === 1) await new Promise((r) => setTimeout(r, 10)); return { ok: true, hasClaude: true }; });
+    const results = await Promise.all([t.manager.start(OLD_ID).then(() => "ok", (e: Error) => e.message), t.manager.start(OLD_ID).then(() => "ok", (e: Error) => e.message)]);
+    expect(results.filter((r) => r === "ok")).toHaveLength(1);
+    expect(await readdir(t.relayDir)).toHaveLength(1);
+  });
+
+  const gate = { open: () => undefined as void };
+  for (const [label, setupFn, reason] of [
+    ["send_failed", (t: Awaited<ReturnType<typeof setup>>) => { gate.open(); void t; }, "send_failed"],
+    ["gone", (t: Awaited<ReturnType<typeof setup>>) => { t.old.exited = true; }, "gone"],
+    ["handoff_timeout", (t: Awaited<ReturnType<typeof setup>>) => { t.state.peekOk = false; }, "handoff_timeout"],
+  ] as const) {
+    it(`K2 ${label} で失敗したら予約が消え、次の start が通る`, async () => {
+      const t = track(await setup());
+      warns();
+      t.state.occupied = 15;
+      await second(t, ID2);
+      // 手順 1 の送信を、失敗させる合図が来るまで止めておく
+      let release: () => void = () => undefined;
+      const held = new Promise<void>((r) => { release = r; });
+      t.hub.submitText.mockImplementation(async (id: string) => { await held; return label !== "send_failed" || id !== OLD_ID; });
+      gate.open = release;
+      await t.manager.start(OLD_ID);
+      await expect(t.manager.start(ID2)).rejects.toThrow("too many sessions");
+      setupFn(t);
+      if (label !== "send_failed") release();
+      await t.manager.settled();
+      expect(t.manager.list()[0]).toMatchObject({ phase: "failed", reason });
+      await expect(t.manager.start(ID2)).resolves.toBeDefined();
+    });
+  }
+
+  it("K2 restore の後は予約を数えず、開いた会話として 1 つだけ数える", async () => {
+    const t = track(await setup());
+    t.state.occupied = 14; // 上限 16。予約 1 + 開いている 14 = 15 < 16
+    const seen: number[] = [];
+    const orig = t.sessions.restore.getMockImplementation() as Parameters<typeof t.sessions.restore.mockImplementation>[0];
+    t.sessions.restore.mockImplementation((input) => { const r = orig(input); t.state.occupied += 1; return r; });
+    t.hub.checkInput.mockImplementation(async (id: string) => { if (id !== OLD_ID) seen.push(t.sessions.occupiedCount()); return { ok: true, hasClaude: true }; });
+    await t.manager.start(OLD_ID);
+    await writeFile(path.join(await folderOf(t.relayDir), "HANDOFF.md"), "x");
+    await t.manager.settled();
+    expect(t.manager.list()[0]).toMatchObject({ phase: "done" });
+    expect(t.state.occupied).toBe(15);
+    expect(seen.length).toBeGreaterThan(0);
+    // 受付の席の確かめは、空き 1 に予約 1 を足して埋まる（16 開いている + 0 でなく 15 + 1）
+    t.state.occupied = 15;
+    await second(t, ID2);
+    await expect(t.manager.start(ID2)).resolves.toBeDefined();
+  });
+
+  it("K3 fail のたびに `relay: failed at=` が 1 行。理由・段階・id 8 字・auto が入り、名前とパスは入らない", async () => {
+    const spy = warns();
+    const t = track(await setup({ oldName: "秘密の名前" }));
+    await t.manager.start(OLD_ID, { auto: true });
+    const folder = await folderOf(t.relayDir);
+    t.state.occupied = MAX_SEATS;
+    await writeFile(path.join(folder, "HANDOFF.md"), "x");
+    await t.manager.settled();
+    const lines = failedLines(spy);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toBe("relay: failed at=2026-10-14T00:00:00.000Z reason=full phase=launching old=abcdef12 auto=true");
+    expect(lines[0]).not.toContain("秘密の名前");
+    expect(lines[0]).not.toContain("設計");
+    expect(lines[0]).not.toContain("HANDOFF.md");
+    expect(lines[0]).not.toContain(t.relayDir);
+  });
+
+  it("K3 手順 1 の失敗は phase=handoff、手動は auto=false", async () => {
+    const spy = warns();
+    const t = track(await setup());
+    t.state.submitOld = false;
+    await t.manager.start(OLD_ID);
+    await t.manager.settled();
+    expect(failedLines(spy)).toEqual(["relay: failed at=2026-10-14T00:00:00.000Z reason=send_failed phase=handoff old=abcdef12 auto=false"]);
   });
 });

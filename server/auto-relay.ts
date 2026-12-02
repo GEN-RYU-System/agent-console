@@ -14,7 +14,7 @@ export interface AutoRelayTimings {
   idleMs: number;
   /** 見回りの間隔 */
   sweepMs: number;
-  /** 受付で断られた会話を次に試すまで（受け付けた後の失敗は引き継ぎ元として覚えられ、二度と試さない） */
+  /** 受付で断られた会話を次に試すまで（受け付けた後の失敗は引き継ぎ元として覚えられ、二度と試さない。席の予約（relay.ts reservedSeats）で、受付の後に席が無くて止まるのは、引き継ぎ中に別の手段で席が埋まったときだけ） */
   retryMs: number;
   /** 子の命令がこれより長く生きていれば引き継がない */
   childMinAgeMs: number;
@@ -59,6 +59,8 @@ export class AutoRelay {
   /** 引き継ぎが動いている会話（結果は start の onSettled で届く） */
   private readonly inflight = new Set<string>();
   private readonly lastFailedAt = new Map<string, number>();
+  /** 会話ごとに最後に記録へ書いた「飛ばした理由」（変わったときだけ書くため） */
+  private readonly lastSkip = new Map<string, string>();
   /** 引き継ぎが done になった会話（閉じるのに失敗して残っても、2 度目はしない） */
   private readonly relayed = new Set<string>();
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -67,11 +69,11 @@ export class AutoRelay {
 
   /** 標本 1 回分。states が null（取得失敗）なら全員 0 からやり直す */
   sample(states: ReadonlyMap<string, SessionState> | null, at: number, agents: ReadonlyMap<string, { startedAt: number; pid: number }>): void {
-    if (states === null) { this.tracked.clear(); return; }
-    for (const id of [...this.tracked.keys()]) if (!states.has(id)) this.tracked.delete(id);
+    if (states === null) { this.tracked.clear(); this.lastSkip.clear(); return; }
+    for (const id of [...this.tracked.keys()]) if (!states.has(id)) { this.tracked.delete(id); this.lastSkip.delete(id); }
     for (const [id, state] of states) {
       const agent = agents.get(id);
-      if (agent === undefined) { this.tracked.delete(id); continue; }
+      if (agent === undefined) { this.tracked.delete(id); this.lastSkip.delete(id); continue; }
       const prev = this.tracked.get(id) ?? { prevAt: null, prevIdle: false, idleMs: 0, startedAt: agent.startedAt, pid: agent.pid };
       const idle = state === "idle";
       // スリープ明けなど標本の間が空きすぎたら、idle を 0 から数え直す（routine-closer と同じ）
@@ -103,13 +105,22 @@ export class AutoRelay {
     else this.lastFailedAt.set(sessionId, this.deps.now());
   }
 
-  private replyOk(claudeSessionId: string | undefined): boolean {
-    if (claudeSessionId === undefined) return false;
+  /** 見回りが飛ばした理由を、前と変わったときだけ 1 行書く（本文・名前は書かない） */
+  private skip(id: string, why: string, at: number): void {
+    if (this.lastSkip.get(id) === why) return;
+    this.lastSkip.set(id, why);
+    console.warn(`auto-relay: skip at=${new Date(at).toISOString()} id=${id.slice(0, 8)} why=${why}`);
+  }
+
+  /** 返事が引き継ぎに足りない理由。null が合格 */
+  private replyWhy(claudeSessionId: string | undefined): string | null {
+    if (claudeSessionId === undefined) return "no_reply";
     const reply = this.deps.lastReply(claudeSessionId);
-    if (reply === null || reply.truncated) return false;
-    if (this.deps.isHandoffReply(reply.text)) return false;
-    if (replyVerdict(reply.text) !== "close") return false;
-    return !PO_QUESTION_MARK.test(reply.text);
+    if (reply === null) return "no_reply";
+    if (reply.truncated) return "cut_reply";
+    if (this.deps.isHandoffReply(reply.text)) return "handoff_reply";
+    if (replyVerdict(reply.text) !== "close") return "not_close";
+    return PO_QUESTION_MARK.test(reply.text) ? "po_question" : null;
   }
 
   /** Claude の pid の子孫（自身を除く）に、長く生きている命令が 1 つも無いとき true。表が読めなければ false */
@@ -154,17 +165,22 @@ export class AutoRelay {
     let table: PsAgeRow[] | null | undefined;
     for (const [id, t] of [...this.tracked]) {
       try {
-        if (this.inflight.has(id) || this.relayed.has(id) || this.deps.wasRelaySource(id)) continue;
+        if (this.inflight.has(id)) { this.skip(id, "inflight", at); continue; }
+        if (this.relayed.has(id)) { this.skip(id, "relayed", at); continue; }
+        if (this.deps.wasRelaySource(id)) { this.skip(id, "source", at); continue; }
         const info = this.deps.session(id);
-        if (info === undefined || info.exited) { this.tracked.delete(id); continue; }
-        if (at - t.startedAt < timings.ageMs) continue;
-        if (t.idleMs < timings.idleMs) continue;
+        if (info === undefined || info.exited) { this.tracked.delete(id); this.lastSkip.delete(id); continue; }
+        if (at - t.startedAt < timings.ageMs) { this.skip(id, "young", at); continue; }
+        if (t.idleMs < timings.idleMs) { this.skip(id, "busy", at); continue; }
         const failed = this.lastFailedAt.get(id);
-        if (failed !== undefined && at - failed < timings.retryMs) continue;
-        if (!this.replyOk(info.claudeSessionId)) continue;
-        if (this.deps.hasPendingWork(id)) continue;
+        if (failed !== undefined && at - failed < timings.retryMs) { this.skip(id, "retry_wait", at); continue; }
+        const why = this.replyWhy(info.claudeSessionId);
+        if (why !== null) { this.skip(id, why, at); continue; }
+        if (this.deps.hasPendingWork(id)) { this.skip(id, "pending", at); continue; }
         if (table === undefined) table = await this.deps.readAges().catch(() => null);
-        if (table === null || !this.childrenQuiet(t.pid, table)) continue;
+        if (table === null) { this.skip(id, "ps_unread", at); continue; }
+        if (!this.childrenQuiet(t.pid, table)) { this.skip(id, "children", at); continue; }
+        this.skip(id, "start", at);
         // 結果が start の戻りより先に届いても取りこぼさないよう、呼ぶ前に動いている印を付ける
         this.inflight.add(id);
         try {
@@ -173,7 +189,7 @@ export class AutoRelay {
           // 受付で断られた（入力待ちでない・席が無い等）。失敗として数え、60 分は試さない
           this.inflight.delete(id);
           this.lastFailedAt.set(id, now());
-          console.warn("auto-relay: start refused:", e instanceof Error ? e.message : e);
+          console.warn(`auto-relay: start refused at=${new Date(at).toISOString()} id=${id.slice(0, 8)}: ${e instanceof Error ? e.message : String(e)}`);
         }
       } catch (e) {
         console.warn("auto-relay: check failed:", e instanceof Error ? e.message : e);
